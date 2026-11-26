@@ -15,6 +15,11 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [
 ### Değişti
 - Sanal hesap (hedef), god mode sermayesi ve hedef ilerlemesi artık yalnız ajanın biletlerini değil, hesaptaki tüm gerçekleşen kâr/zararı sayar: Binance'ta elle yapılan işlemler, kısmi kapanışlar, komisyon ve funding dahil. Borsa bu bilgiyi veremezse eskisi gibi ajanın günlüğü kullanılır.
 - R tabanlı istatistikler "ajan biletleri" olarak etiketlendi; Geçmiş'teki bilet listesi "Ajan biletleri" oldu.
+- **Kademeli kâr alma**: hedefe tek seferde değil adım adım gidilir. Fiyat 1R lehe gidince pozisyonun yarısı kârla kapanır (`execution.partial_exit_pct` %50, `execution.partial_exit_r` 1.0; 0 = kapalı), kalanı hedefe kadar devam eder. İlk kâr alınınca stop girişe (komisyon dahil) çekilir (`execution.breakeven_after_partial`); kalan pozisyon artık zarar etmez. Binance'te ayrı bir reduce-only kâr emri (`tp1`) girişten önce konur; `watch` stop'u taşır ve Telegram'a "Kısmi kâr alındı" bildirimi gönderir. Fiyat girişin gerisindeyse eski stop yerinde kalır ve bir sonraki turda yeniden denenir. Paper simülasyonu da aynı şekilde çalışır. Pozisyon çok küçükse ikiye bölünemez ve tek hedef kullanılır.
+- Onay penceresinde "Kademeli kâr" satırı ve "Neden bu işlem?" açıklamasında "Kademeli kâr alma" adımı.
+
+- Panelden hedef değiştirilirken açık bir `tp1` emri yerinde kalır; yeni hedef yalnızca kalan miktarı kapsar.
+- Kısmi kâr + girişte stop ile biten işlemler geçmişte "kademeli kâr" olarak görünür.
 
 ## [0.11.0] - 2026-11-26
 

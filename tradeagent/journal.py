@@ -132,7 +132,12 @@ CREATE TABLE IF NOT EXISTS notifications (
 );
 """
 
-_EXIT_REASON_TR = {"stop": "stop", "take_profit": "take-profit", "close": "piyasa kapanışı", "entry": "giriş"}
+_EXIT_REASON_TR = {
+    "stop": "stop", "take_profit": "take-profit", "close": "piyasa kapanışı", "entry": "giriş",
+    "tp1": "kısmi kâr (kademeli)",
+}
+# Columns added after the first release: (table, column, type). Old journals get them on open.
+_ADDED_COLUMNS = (("tickets", "partial_at", "TEXT"),)
 
 
 def _iso(moment: datetime) -> str:
@@ -218,6 +223,7 @@ class Journal:
             self._conn.row_factory = sqlite3.Row
             with self._conn:
                 self._conn.executescript(_SCHEMA)
+                self._add_columns()
         except sqlite3.DatabaseError as exc:
             raise JournalError(
                 f"Journal okunamadı: {self.path} ({exc}). Dosyayı yedekten geri yükleyin; "
@@ -226,6 +232,12 @@ class Journal:
 
     def close(self) -> None:
         self._conn.close()
+
+    def _add_columns(self) -> None:
+        for table, column, kind in _ADDED_COLUMNS:
+            existing = {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            if column not in existing:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
     # --- setups / tickets ------------------------------------------------------------------
 
@@ -495,6 +507,21 @@ class Journal:
             )
             if note:
                 self._append_note("tickets", ticket_id, note)
+
+    def mark_partial(self, ticket_id: str, note: str) -> bool:
+        """Record (once) that the ticket's staged take-profit was handled; ``False`` if it already was."""
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE tickets SET partial_at = ? WHERE id = ? AND partial_at IS NULL",
+                (_iso(datetime.now(UTC)), ticket_id),
+            )
+            if cursor.rowcount == 1:
+                self._append_note("tickets", ticket_id, note)
+        return cursor.rowcount == 1
+
+    def partial_done(self, ticket_id: str) -> bool:
+        row = self._conn.execute("SELECT partial_at FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+        return row is not None and row["partial_at"] is not None
 
     def realized_pnl(self, broker: str, since: datetime | None) -> float:
         """Net P&L of ``broker``'s tickets closed at or after ``since`` (all of them when ``None``)."""

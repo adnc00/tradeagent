@@ -62,6 +62,10 @@ execution:
                                   # (hedef yönünde uzaklık sorun değil: limit giriş geri çekilmeyi bekler)
   ticket_max_age_minutes: 60      # bu kadar dakikadan eski bilet gönderilmez (yeniden tarayın)
   entry_expiry_minutes: 120       # gönderilen giriş bu sürede dolmazsa (veya fiyat önce hedefe giderse) iptal edilir
+  # Kademeli kâr alma: pozisyonun bir kısmı erken kapanır, kalanı hedefe kadar risksiz devam eder.
+  partial_exit_pct: 50            # pozisyonun yüzde kaçı erken kapanır (0 = kapalı; aksi halde 10-90)
+  partial_exit_r: 1.0             # erken kâr, fiyat stop mesafesinin kaç katı lehe gidince alınır (1.0 = 1R; 0.3-5)
+  breakeven_after_partial: true   # erken kâr alınınca stop girişe (komisyon dahil) çekilir; kalan pozisyon zarar etmez
 
 paper:
   equity: 10000            # yerel simülasyonun başlangıç özsermayesi

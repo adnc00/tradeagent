@@ -6,6 +6,7 @@ used for the entry, why the stop and the target sit where they do, the
 reward-to-risk and what can go wrong.
 """
 
+from tradeagent.exits import PartialPlan
 from tradeagent.models import OrderTicket, Setup
 from tradeagent.notify import num
 from tradeagent.risk import rr_after_fees
@@ -53,8 +54,30 @@ def _risks() -> tuple[str, str]:
     )
 
 
-def explain(ticket: OrderTicket, setup: Setup | None) -> list[tuple[str, str]]:
-    """(başlık, açıklama) satırları, yeni başlayan biri için."""
+def _staged_lines(ticket: OrderTicket, partial: PartialPlan | None) -> list[tuple[str, str]]:
+    if partial is None:
+        return []
+    long = ticket.side.value == "long"
+    rest = 100.0 - partial.pct
+    text = (
+        f"Hedefe tek seferde gidilmez, adım adım gidilir. Fiyat {tr(partial.tp1_price)} seviyesine "
+        f"{'çıkınca' if long else 'inince'} (riske edilen mesafenin {tr(partial.r)} katı kadar lehe gidince, "
+        f"{tr(partial.r)}R) pozisyonun %{tr(partial.pct)} kadarı kârla kapanır; kalan %{tr(rest)} hedef "
+        f"{tr(ticket.take_profit)} seviyesine kadar devam eder."
+    )
+    if partial.move_stop:
+        text += (
+            f" Bu ilk kâr alınınca stop giriş fiyatına ({tr(round(partial.breakeven_price, 8))}, komisyon dahil) "
+            "çekilir: kalan kısım artık zarar etmez. Böylece kârın bir kısmı erkenden cebe girer, geri kalanı "
+            "risksiz koşar; fiyat sonra geri dönse bile işlem kârla ya da başabaş biter."
+        )
+    else:
+        text += " Böylece kârın bir kısmı erkenden cebe girer; stop ise yerinde kalır (ayar gereği)."
+    return [("Kademeli kâr alma", text)]
+
+
+def explain(ticket: OrderTicket, setup: Setup | None, partial: PartialPlan | None = None) -> list[tuple[str, str]]:
+    """(başlık, açıklama) satırları, yeni başlayan biri için. ``partial``: kademeli kâr planı (varsa)."""
     long = ticket.side.value == "long"
     action = "alış (long: fiyatın yükselmesinden kazanç)" if long else "açığa satış (short: fiyatın düşmesinden kazanç)"
     if setup is None:
@@ -63,6 +86,7 @@ def explain(ticket: OrderTicket, setup: Setup | None) -> list[tuple[str, str]]:
             ("Stop", f"Fiyat {tr(ticket.stop)} seviyesine {'inerse' if long else 'çıkarsa'} pozisyon zararla kapanır; "
                      "zarar bu noktada sınırlanır."),
             ("Hedef", f"Fiyat {tr(ticket.take_profit)} seviyesine {'çıkarsa' if long else 'inerse'} pozisyon kârla kapanır."),
+            *_staged_lines(ticket, partial),
             *_reward_lines(ticket),
             _risks(),
         ]
@@ -106,6 +130,7 @@ def explain(ticket: OrderTicket, setup: Setup | None) -> list[tuple[str, str]]:
             f"Hedef {tr(ticket.take_profit)}: {'yukarıdaki' if long else 'aşağıdaki'} ilk dokunulmamış {target_name}. "
             f"Bu seviyede bekleyen emirler fiyatı kendine çeker ve fiyat orada çoğu zaman tepki verir; kâr orada alınır."
         )),
+        *_staged_lines(ticket, partial),
         *_reward_lines(ticket),
         _risks(),
     ]

@@ -1156,6 +1156,7 @@ function showPreview(data) {
       ["Pozisyon değeri", money2(m.notional, m.currency)], ["Kaldıraç", t.leverage + "x (marjin " + money2(m.margin, m.currency) + ")"],
       ["Risk (stop olursa)", `${money2(m.risk_amount, m.currency)} = %${m.risk_pct == null ? "-" : n2.format(m.risk_pct)}`],
       ["Hedefte kazanç", m.gain == null ? "-" : `${money2(m.gain, m.currency)} = %${n2.format(m.gain_pct)} (${n2.format(m.rr)}R)`],
+      ...(data.facts || []),
       ["Likidasyon", m.liquidation == null ? "yok (kaldıraçsız)" : price(m.liquidation)],
       ["Hesap bakiyesi", money2(m.equity, m.currency)],
       ["Bilet", id],

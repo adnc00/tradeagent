@@ -10,6 +10,10 @@ Fill model (deliberately conservative):
 * A stop gapped through fills at the candle open (slippage); a take-profit
   gapped through fills at the open (price improvement).
 * Fees are ``ticket.fee_rate`` on the notional of every fill.
+* Staged take-profit (``partial_exit``, see ``tradeagent.exits``): ``tp1`` closes
+  ``qty1`` when price touches it, then the stop moves to break-even if enabled;
+  the rest exits at the (moved) stop or the target. The moved stop is first
+  checked on the next candle (the order inside the ``tp1`` candle is unknown).
 
 The paper account holds one currency-agnostic equity number; there is no FX
 conversion between symbols quoted in different currencies.
@@ -30,6 +34,7 @@ from typing import Any, Protocol
 import pandas as pd
 
 from tradeagent.brokers.base import Balance, Broker, BrokerError, Fill, OrderResult, Position
+from tradeagent.exits import PartialSettings, partial_plan
 from tradeagent.models import Candle, OrderTicket, Side
 from tradeagent.risk import is_positive, ticket_risk_amount
 
@@ -122,11 +127,27 @@ class PaperBracket:
     closed_at: datetime | None = None
     pnl: float | None = None
     r: float | None = None
+    # Staged take-profit: tp1 closes qty1; afterwards the stop moves to ``breakeven`` (None: it stays).
+    tp1: float | None = None
+    qty1: float = 0.0
+    breakeven: float | None = None
+    closed_qty: float = 0.0
+    partial_pnl: float = 0.0
+    partial_at: datetime | None = None
+
+    @property
+    def open_qty(self) -> float:
+        return self.qty - self.closed_qty
+
+    @property
+    def target_qty(self) -> float:
+        """What the final take-profit closes: the rest after a still-open tp1."""
+        return self.open_qty - self.qty1 if self.tp1 is not None and self.partial_at is None else self.open_qty
 
     def to_json(self) -> dict[str, Any]:
         data = asdict(self)
         data["side"] = self.side.value
-        for key in ("created_at", "filled_at", "closed_at"):
+        for key in ("created_at", "filled_at", "closed_at", "partial_at"):
             data[key] = _iso(getattr(self, key))
         return data
 
@@ -134,7 +155,7 @@ class PaperBracket:
     def from_json(cls, data: dict[str, Any]) -> "PaperBracket":
         values = dict(data)
         values["side"] = Side(values["side"])
-        for key in ("created_at", "filled_at", "closed_at"):
+        for key in ("created_at", "filled_at", "closed_at", "partial_at"):
             values[key] = _parse(values.get(key))
         return cls(**values)
 
@@ -164,8 +185,10 @@ class PaperBroker(Broker):
         market_data: MarketDataSource | None = None,
         sync_timeframe: str = "5m",
         clock: Callable[[], datetime] | None = None,
+        partial_exit: PartialSettings | None = None,
     ) -> None:
         self._path = Path(state_path)
+        self._partial_exit = partial_exit
         self._market_data = market_data
         self._sync_timeframe = sync_timeframe
         self._clock = clock if clock is not None else (lambda: datetime.now(UTC))
@@ -256,13 +279,13 @@ class PaperBroker(Broker):
         if bracket.status != "open" or bracket.fill_price is None:
             return 0.0
         last = self._last_prices.get(bracket.symbol, bracket.fill_price)
-        return (last - bracket.fill_price) * bracket.qty * bracket.side.sign
+        return (last - bracket.fill_price) * bracket.open_qty * bracket.side.sign
 
     def get_balance(self) -> Balance:
         self._reload()
         equity = self._cash + sum(self._unrealized(b) for b in self._brackets)
         margin = sum(
-            b.qty * (b.fill_price if b.fill_price is not None else b.entry) / b.leverage
+            b.open_qty * (b.fill_price if b.fill_price is not None else b.entry) / b.leverage
             for b in self._brackets
             if b.status in _ACTIVE
         )
@@ -274,7 +297,7 @@ class PaperBroker(Broker):
             Position(
                 symbol=b.symbol,
                 side=b.side,
-                qty=b.qty,
+                qty=b.open_qty,
                 entry_price=b.fill_price,
                 stop=b.stop,
                 take_profit=b.take_profit,
@@ -294,9 +317,14 @@ class PaperBroker(Broker):
             if b.status == "pending":
                 orders.append(self._order(b, "entry", "pending"))
             elif b.status == "open":
-                orders.append(self._order(b, "stop", "working"))
-                orders.append(self._order(b, "take_profit", "working"))
+                orders.extend(self._order(b, role, "working") for role in self._exit_roles(b))
         return orders
+
+    @staticmethod
+    def _exit_roles(bracket: PaperBracket) -> list[str]:
+        """Exit legs still working: tp1 only until it filled."""
+        tp1 = ["tp1"] if bracket.tp1 is not None and bracket.partial_at is None else []
+        return ["stop", *tp1, "take_profit"]
 
     @staticmethod
     def _order(bracket: PaperBracket, role: str, status: str) -> OrderResult:
@@ -308,11 +336,16 @@ class PaperBroker(Broker):
         if role == "stop":
             return OrderResult(
                 f"{bracket.id}-stop", bracket.symbol, bracket.side.exit_action, "stop", "stop_market",
-                bracket.qty, bracket.stop, status,
+                bracket.open_qty, bracket.stop, status,
+            )
+        if role == "tp1":
+            return OrderResult(
+                f"{bracket.id}-tp1", bracket.symbol, bracket.side.exit_action, "tp1", "limit",
+                bracket.qty1, bracket.tp1, status,
             )
         return OrderResult(
             f"{bracket.id}-tp", bracket.symbol, bracket.side.exit_action, "take_profit", "limit",
-            bracket.qty, bracket.take_profit, status,
+            bracket.target_qty, bracket.take_profit, status,
         )
 
     # --- order entry -----------------------------------------------------------------------
@@ -347,12 +380,18 @@ class PaperBroker(Broker):
             risk_amount=ticket_risk_amount(ticket),
             created_at=self._clock(),
         )
+        if self._partial_exit is not None:
+            plan = partial_plan(
+                ticket, self._partial_exit, lambda qty: self.normalize_qty(ticket.symbol, qty), 0.0, float(ticket.fee_rate)
+            )
+            if plan is not None:
+                bracket.tp1, bracket.qty1 = plan.tp1_price, plan.qty1
+                bracket.breakeven = plan.breakeven_price if plan.move_stop else None
         with self._transaction():
             self._brackets.append(bracket)
         return [
             self._order(bracket, "entry", "pending"),
-            self._order(bracket, "stop", "attached"),
-            self._order(bracket, "take_profit", "attached"),
+            *(self._order(bracket, role, "attached") for role in self._exit_roles(bracket)),
         ]
 
     def cancel_all(self) -> int:
@@ -392,8 +431,8 @@ class PaperBroker(Broker):
             for b in self._brackets:
                 if b.status == "open" and b.symbol == symbol:
                     price, note = self._close_price(b)
-                    self._exit(b, price, "close", now)
-                    return OrderResult(f"{b.id}-close", b.symbol, b.side.exit_action, "close", "market", b.qty, price, "filled", note)
+                    fill = self._exit(b, price, "close", now)
+                    return OrderResult(f"{b.id}-close", b.symbol, b.side.exit_action, "close", "market", fill.qty, price, "filled", note)
         raise BrokerError(f"{symbol} için açık pozisyon yok.")
 
     def close_all(self) -> list[OrderResult]:
@@ -404,10 +443,10 @@ class PaperBroker(Broker):
                 if b.status != "open":
                     continue
                 price, note = self._close_price(b)
-                self._exit(b, price, "close", now)
+                fill = self._exit(b, price, "close", now)
                 results.append(
                     OrderResult(
-                        f"{b.id}-close", b.symbol, b.side.exit_action, "close", "market", b.qty, price, "filled", note
+                        f"{b.id}-close", b.symbol, b.side.exit_action, "close", "market", fill.qty, price, "filled", note
                     )
                 )
         return results
@@ -502,13 +541,48 @@ class PaperBroker(Broker):
                     fills.append(self._exit(b, exit_price, "stop", candle.ts))
                 continue
             target_hit = candle.high >= b.take_profit if long else candle.low <= b.take_profit
+            tp1_open = b.tp1 is not None and b.partial_at is None
+            tp1_hit = tp1_open and (candle.high >= b.tp1 if long else candle.low <= b.tp1)
             if stop_hit:
                 price = min(b.stop, candle.open) if long else max(b.stop, candle.open)
                 fills.append(self._exit(b, price, "stop", candle.ts))
-            elif target_hit:
+                continue
+            if tp1_hit:
+                price = max(b.tp1, candle.open) if long else min(b.tp1, candle.open)
+                fills.append(self._partial(b, price, candle.ts))
+            if target_hit:
                 price = max(b.take_profit, candle.open) if long else min(b.take_profit, candle.open)
                 fills.append(self._exit(b, price, "take_profit", candle.ts))
         return fills
+
+    def _partial(self, bracket: PaperBracket, price: float, ts: datetime) -> Fill:
+        """tp1 closes ``qty1``; its share of the entry fee is booked with it. Then the stop moves."""
+        entry_price = bracket.fill_price if bracket.fill_price is not None else bracket.entry
+        qty = bracket.qty1
+        fee = qty * price * bracket.fee_rate
+        gross = (price - entry_price) * qty * bracket.side.sign
+        self._cash += gross - fee
+        pnl = gross - fee - bracket.entry_fee * qty / bracket.qty
+        bracket.closed_qty += qty
+        bracket.partial_pnl, bracket.partial_at = pnl, ts
+        if bracket.breakeven is not None:
+            bracket.stop = bracket.breakeven
+        fill = Fill(
+            id=f"{bracket.id}-tp1",
+            order_id=f"{bracket.id}-tp1",
+            ticket_id=bracket.ticket_id,
+            ts=ts,
+            symbol=bracket.symbol,
+            side=bracket.side.exit_action,
+            kind="tp1",
+            qty=qty,
+            price=price,
+            fee=fee,
+            pnl=pnl,
+            r=pnl / bracket.risk_amount if bracket.risk_amount > 0 else None,
+        )
+        self._fills.append(fill)
+        return fill
 
     def _fill_entry(self, bracket: PaperBracket, price: float, ts: datetime) -> Fill:
         fee = bracket.qty * price * bracket.fee_rate
@@ -530,14 +604,20 @@ class PaperBroker(Broker):
         return fill
 
     def _exit(self, bracket: PaperBracket, price: float, reason: str, ts: datetime) -> Fill:
+        """Close what is left. The fill carries this part's P&L; the bracket the whole ticket's."""
         entry_price = bracket.fill_price if bracket.fill_price is not None else bracket.entry
-        fee = bracket.qty * price * bracket.fee_rate
-        gross = (price - entry_price) * bracket.qty * bracket.side.sign
+        qty = bracket.open_qty
+        fee = qty * price * bracket.fee_rate
+        gross = (price - entry_price) * qty * bracket.side.sign
         self._cash += gross - fee
-        pnl = gross - bracket.entry_fee - fee
+        pnl = gross - bracket.entry_fee * qty / bracket.qty - fee
         r_multiple = pnl / bracket.risk_amount if bracket.risk_amount > 0 else None
-        bracket.status, bracket.exit_price, bracket.exit_reason = "closed", price, reason
-        bracket.closed_at, bracket.pnl, bracket.r = ts, pnl, r_multiple
+        total = pnl + bracket.partial_pnl
+        staged = bracket.partial_at is not None and reason == "stop" and bracket.stop == bracket.breakeven
+        bracket.status, bracket.exit_price, bracket.exit_reason = "closed", price, "partial" if staged else reason
+        bracket.closed_qty += qty
+        bracket.closed_at, bracket.pnl = ts, total
+        bracket.r = total / bracket.risk_amount if bracket.risk_amount > 0 else None
         order_suffix = {"stop": "stop", "take_profit": "tp", "close": "close"}[reason]
         fill = Fill(
             id=f"{bracket.id}-exit",
@@ -547,7 +627,7 @@ class PaperBroker(Broker):
             symbol=bracket.symbol,
             side=bracket.side.exit_action,
             kind=reason,
-            qty=bracket.qty,
+            qty=qty,
             price=price,
             fee=fee,
             pnl=pnl,

@@ -14,14 +14,16 @@ Bracket order of operations (verified against the installed ccxt 4.5.93):
    symbol (one ticket per symbol).
 2. Isolated margin and the ticket's leverage.
 3. Protective stop: STOP_MARKET, ``reduceOnly`` with the ticket's quantity, then
-   the take-profit the same way. Both exist BEFORE the entry, so a filled entry
-   is never unprotected; reduce-only means they can only shrink the position,
-   never open or flip one. (``closePosition`` legs are refused by Binance while
-   no position exists, error -4509; reduce-only legs are accepted, verified on
-   Demo Trading on 2026-11-25.)
+   the take-profit the same way. With a staged take-profit (``partial_exit``,
+   see ``tradeagent.exits``) a reduce-only ``tp1`` leg for part of the quantity
+   comes first and the final take-profit covers the rest. All exist BEFORE the
+   entry, so a filled entry is never unprotected; reduce-only means they can only
+   shrink the position, never open or flip one. (``closePosition`` legs are
+   refused by Binance while no position exists, error -4509; reduce-only legs
+   are accepted, verified on Demo Trading on 2026-11-25.)
 4. The limit entry.
 
-Every leg carries a deterministic client order id (``<ticket>-s/-t/-e``). A
+Every leg carries a deterministic client order id (``<ticket>-s/-t1/-t/-e``). A
 network error or timeout is resolved by looking the order up by that id;
 a state that still cannot be verified raises ``OrderStateUnknown`` and the
 protective legs are left in place. A definitive rejection cancels the legs
@@ -31,6 +33,7 @@ says exactly what could and could not be cancelled.
 
 import os
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from collections.abc import Callable, Iterable, Mapping
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
@@ -50,16 +53,19 @@ from tradeagent.brokers.base import (
     TicketResult,
 )
 from tradeagent.brokers.data import fetch_ccxt
+from tradeagent.exits import PartialPlan, PartialSettings, breakeven_price, partial_plan
 from tradeagent.models import OrderTicket, Side
 from tradeagent.risk import is_positive
 
 LIVE_CRYPTO_EXCHANGE = "binanceusdm"
-_LEG_SUFFIX = {"stop": "s", "take_profit": "t", "entry": "e"}
-_CONDITIONAL_ROLES = ("stop", "take_profit")
+_LEG_SUFFIX = {"stop": "s", "take_profit": "t", "tp1": "t1", "entry": "e"}
+_CONDITIONAL_ROLES = ("stop", "take_profit", "tp1")
 _OPEN_STATUSES = ("open", "new", "partially_filled")
 # Binance income types that are P&L; transfers, deposits and bonuses are not.
 _INCOME_KINDS = {"REALIZED_PNL": "realized", "COMMISSION": "fee", "FUNDING_FEE": "funding"}
 _SETTLE_ASSET = "USDT"
+
+_GONE_STATUSES = ("canceled", "cancelled", "expired", "rejected")
 
 
 def api_key_names(exchange_id: str) -> tuple[str, str]:
@@ -125,6 +131,7 @@ class CcxtBroker(Broker):
         testnet: bool,
         allowlist: Iterable[str] = (),
         env: Mapping[str, str] | None = None,
+        partial_exit: PartialSettings | None = None,
     ) -> None:
         if exchange_id != LIVE_CRYPTO_EXCHANGE:
             raise BrokerError(
@@ -162,6 +169,8 @@ class CcxtBroker(Broker):
         self._allowlist = tuple(s for s in allowlist if "/" in s)
         self._markets_loaded = False
         self._income_cache: dict[int, tuple[float, list[IncomeEvent]]] = {}
+
+        self._partial_exit = partial_exit
 
     def __repr__(self) -> str:
         return f"CcxtBroker(name={self.name!r}, environment={self.environment!r})"
@@ -214,6 +223,31 @@ class CcxtBroker(Broker):
             _to_tick(stop, tick, toward_entry_from_below if long else toward_entry_from_above),
             [_to_tick(t, tick, toward_entry_from_above if long else toward_entry_from_below) for t in targets],
         )
+
+    def min_qty(self, symbol: str) -> float:
+        """The venue's smallest order quantity for ``symbol`` (0 when it states none)."""
+        minimum = ((self._market(symbol).get("limits") or {}).get("amount") or {}).get("min")
+        return float(minimum) if minimum is not None else 0.0
+
+    def partial_plan(self, ticket: OrderTicket) -> PartialPlan | None:
+        """The staged take-profit this broker places for ``ticket`` (``None``: a single take-profit).
+
+        ``tp1`` is rounded to the tick toward the entry, like every target.
+        """
+        if self._partial_exit is None:
+            return None
+        symbol = ticket.symbol
+        plan = partial_plan(
+            ticket, self._partial_exit, lambda qty: self.normalize_qty(symbol, qty), self.min_qty(symbol),
+            ticket.fee_rate,
+        )
+        if plan is None:
+            return None
+        _, _, (tp1,) = self.normalize_prices(symbol, ticket.side, ticket.entry, ticket.stop or 0.0, [plan.tp1_price])
+        sign, target = ticket.side.sign, ticket.take_profit or 0.0
+        if not ((tp1 - ticket.entry) * sign > 0 and (target - tp1) * sign > 0):
+            return None
+        return replace(plan, tp1_price=tp1)
 
     def venue_problems(self, ticket: OrderTicket) -> list[str]:
         limits = self._market(ticket.symbol).get("limits", {})
@@ -300,7 +334,10 @@ class CcxtBroker(Broker):
 
     def set_protection(self, symbol: str, *, stop: float | None, take_profit: float | None) -> list[OrderResult]:
         """Put a reduce-only stop and/or take-profit on an open position. The new legs are placed
-        before the old ones of the same role are cancelled, so the position is never unprotected."""
+        before the old ones of the same role are cancelled, so the position is never unprotected.
+
+        The stop covers the whole position. A still-open ``tp1`` leg of a staged take-profit is
+        kept, and the new take-profit covers only what ``tp1`` will not close."""
         position = self._position(symbol)
         if stop is None and take_profit is None:
             raise BrokerError("Stop ya da hedeften en az biri gerekli.")
@@ -312,28 +349,38 @@ class CcxtBroker(Broker):
             raise BrokerError(f"Hedef ({take_profit}) güncel fiyatın ({reference}) {'üstünde' if sign > 0 else 'altında'} olmalı.")
         exit_side = position.side.exit_action
         stamp = f"p{int(time.time() * 1000) % 10**12}"
-        placed: list[tuple[str, dict[str, Any]]] = []
-        for role, level, key in (("stop", stop, "stopLossPrice"), ("take_profit", take_profit, "takeProfitPrice")):
+        open_orders = self._raw_open_orders(symbol)
+        target_qty = position.qty
+        if take_profit is not None:
+            tp1_qty = sum(float(raw.get("amount") or 0.0) for raw, _ in open_orders if _role_of(raw) == "tp1")
+            rest = self.normalize_qty(symbol, round(position.qty - tp1_qty, 12)) if tp1_qty else 0.0
+            if 0 < rest < position.qty:
+                target_qty = rest
+        placed: list[tuple[str, dict[str, Any], float]] = []
+        for role, level, key, qty in (
+            ("stop", stop, "stopLossPrice", position.qty),
+            ("take_profit", take_profit, "takeProfitPrice", target_qty),
+        ):
             if level is None:
                 continue
             params = {key: level, "reduceOnly": True, "clientOrderId": f"{stamp}-{_LEG_SUFFIX[role]}"}
             try:
-                raw = self._exchange.create_order(symbol, "market", exit_side, position.qty, None, params)
+                raw = self._exchange.create_order(symbol, "market", exit_side, qty, None, params)
             except ccxt.BaseError as exc:
                 raise BrokerError(f"{role} konamadı ({exc}); eski koruma yerinde bırakıldı.") from exc
-            placed.append((role, raw))
-        new_ids = {str(raw.get("id")) for _, raw in placed}
-        roles = {role for role, _ in placed}
-        for raw, conditional in self._raw_open_orders(symbol):
+            placed.append((role, raw, qty))
+        new_ids = {str(raw.get("id")) for _, raw, _ in placed}
+        roles = {role for role, _, _ in placed}
+        for raw, conditional in open_orders:
             if not conditional or str(raw.get("id")) in new_ids:
                 continue
             if _role_of(raw) in roles:
                 self._cancel_leg(symbol, _role_of(raw), raw)
         return [
             OrderResult(id=str(raw.get("clientOrderId") or raw.get("id")), symbol=symbol, side=exit_side, role=role,
-                        type="market", qty=position.qty, price=raw.get("stopPrice") or raw.get("triggerPrice"),
+                        type="market", qty=qty, price=raw.get("stopPrice") or raw.get("triggerPrice"),
                         status=str(raw.get("status") or "open"), note="reduce-only")
-            for role, raw in placed
+            for role, raw, qty in placed
         ]
 
     def cancel_orphans(self) -> list[str]:
@@ -479,21 +526,22 @@ class CcxtBroker(Broker):
 
         ids = client_order_ids(ticket.id)
         entry_side, exit_side = ticket.side.entry_action, ticket.side.exit_action
+        plan = self.partial_plan(ticket)
+        quantities = {"stop": qty, "entry": qty, "take_profit": plan.qty2 if plan else qty}
+        prices = {"stop": stop, "take_profit": take_profit, "entry": ticket.entry}
+        if plan is not None:
+            quantities["tp1"], prices["tp1"] = plan.qty1, plan.tp1_price
+
+        def exit_leg(role: str, key: str) -> tuple[str, Callable[[], dict[str, Any]]]:
+            return role, lambda: exchange.create_order(
+                symbol, "market", exit_side, quantities[role], None,
+                {key: prices[role], "reduceOnly": True, "clientOrderId": ids[role]},
+            )
+
         sends: list[tuple[str, Callable[[], dict[str, Any]]]] = [
-            (
-                "stop",
-                lambda: exchange.create_order(
-                    symbol, "market", exit_side, qty, None,
-                    {"stopLossPrice": stop, "reduceOnly": True, "clientOrderId": ids["stop"]},
-                ),
-            ),
-            (
-                "take_profit",
-                lambda: exchange.create_order(
-                    symbol, "market", exit_side, qty, None,
-                    {"takeProfitPrice": take_profit, "reduceOnly": True, "clientOrderId": ids["take_profit"]},
-                ),
-            ),
+            exit_leg("stop", "stopLossPrice"),
+            *([exit_leg("tp1", "takeProfitPrice")] if plan is not None else []),
+            exit_leg("take_profit", "takeProfitPrice"),
             (
                 "entry",
                 lambda: exchange.create_order(
@@ -518,8 +566,7 @@ class CcxtBroker(Broker):
                 for role, raw in placed:
                     self._cancel_leg(symbol, role, raw)
             raise
-        prices = {"stop": stop, "take_profit": take_profit, "entry": ticket.entry}
-        types = {"stop": "stop_market", "take_profit": "take_profit_market", "entry": "limit"}
+        types = {"stop": "stop_market", "tp1": "take_profit_market", "take_profit": "take_profit_market", "entry": "limit"}
         by_role = dict(placed)
         return [
             OrderResult(
@@ -528,12 +575,13 @@ class CcxtBroker(Broker):
                 side=entry_side if role == "entry" else exit_side,
                 role=role,
                 type=types[role],
-                qty=qty,
+                qty=quantities[role],
                 price=prices[role],
                 status=str(by_role[role].get("status") or "open"),
                 note="reduce-only" if role != "entry" else "",
             )
-            for role in ("entry", "stop", "take_profit")
+            for role in ("entry", "stop", "tp1", "take_profit")
+            if role in by_role
         ]
 
     def reconcile_ticket(self, ticket: OrderTicket) -> str:
@@ -593,10 +641,16 @@ class CcxtBroker(Broker):
         exit_price = exit_value / exited
         reason = "close"
         stop, target = ticket.stop, ticket.take_profit
-        candidates = [(abs(exit_price - level), name) for level, name in ((stop, "stop"), (target, "take_profit")) if level]
+        levels = [(stop, "stop"), (target, "take_profit")]
+        judged = exit_price
+        if self._tp1_filled(ticket):
+            # Staged exit: the last fill tells how the rest ended (target, break-even stop or old stop).
+            levels.append((breakeven_price(ticket, ticket.fee_rate), "partial"))
+            judged = float(last_exit.get("price") or exit_price)
+        candidates = [(abs(judged - level), name) for level, name in levels if level]
         if candidates:
             distance, name = min(candidates)
-            if distance <= exit_price * 0.01:
+            if distance <= judged * 0.01:
                 reason = name
         closed_at = datetime.fromtimestamp(last_exit["timestamp"] / 1000.0, UTC)
         return TicketResult("closed", pnl=pnl - fees, exit_price=exit_price, exit_reason=reason, closed_at=closed_at)
@@ -648,6 +702,29 @@ class CcxtBroker(Broker):
         events.sort(key=lambda e: e.time)
         self._income_cache[start] = (now, events)
         return list(events)
+
+    def _tp1_filled(self, ticket: OrderTicket) -> bool:
+        try:
+            return self.partial_fill(ticket) is not None
+        except BrokerError:  # bookkeeping only: without the leg the plain reason is used
+            return False
+
+    def partial_fill(self, ticket: OrderTicket) -> tuple[float, float] | None:
+        """(quantity, average price) of the ticket's ``tp1`` leg once it has triggered and filled;
+        ``None`` while it is working, was cancelled or never existed. Raises ``OrderStateUnknown``
+        when the venue cannot be asked."""
+        raw = self._lookup(ticket.symbol, client_order_ids(ticket.id)["tp1"], True)
+        if raw is None:
+            return None
+        status = str(raw.get("status") or "").lower()
+        if status in _OPEN_STATUSES or status in _GONE_STATUSES:
+            return None
+        qty = float(raw.get("filled") or raw.get("amount") or 0.0)
+        if qty <= 0:
+            return None
+        keys = ("average", "price", "takeProfitPrice", "triggerPrice", "stopPrice")
+        price = next((raw[key] for key in keys if raw.get(key)), None)
+        return qty, float(price) if price is not None else float(ticket.entry)
 
     def cancel_entry(self, ticket: OrderTicket) -> str | None:
         """Cancel an unfilled entry; then drop its legs, unless a position exists (it filled meanwhile)."""
