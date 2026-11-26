@@ -202,6 +202,16 @@ footer { color: var(--faint); font-size: var(--fs-small); display: flex; justify
 .goal-facts { display: flex; flex-wrap: wrap; gap: 6px 22px; color: var(--muted); margin-top: 10px; font-variant-numeric: tabular-nums; }
 .goal-facts b { color: var(--text); font-weight: 500; }
 @media (max-width: 760px) { .goal { grid-template-columns: 1fr; } }
+.steps { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--rule); display: grid; gap: 8px; }
+.steps-head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap; }
+.steps-head b { font-weight: 500; }
+.steps-head span { color: var(--muted); font-variant-numeric: tabular-nums; }
+.steps-chart { width: 100%; height: 150px; display: block; }
+.steps-chart text { fill: var(--faint); font: 400 11px var(--font); font-variant-numeric: tabular-nums; }
+.steps p { margin: 0; color: var(--faint); font-size: var(--fs-small); }
+.totals { display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--rule); color: var(--muted); font-variant-numeric: tabular-nums; }
+.totals b { color: var(--text); font-weight: 500; }
+.realized-notice { margin-bottom: 12px; }
 
 /* approval queue */
 .queue-empty { color: var(--faint); margin: 0; }
@@ -321,9 +331,14 @@ dialog::backdrop { background: rgba(0,0,0,.62); }
           <div class="goal-facts" id="goal-facts"></div>
         </div>
       </div>
+      <div class="steps" id="steps">
+        <div class="steps-head"><b>Adım adım ilerleme</b><span id="steps-count">-</span></div>
+        <svg class="steps-chart" id="steps-chart" role="img" aria-label="Her kapanıştan sonra sermaye: başlangıçtan hedefe basamaklar"></svg>
+        <p>Hedefe tek bir işlemle değil, birçok küçük adımla gidilir; her işlem sermayenin yalnızca küçük bir kısmını riske eder.</p>
+      </div>
     </section>
     <section class="card kpis" aria-label="Performans">
-      <div class="kpi"><label>Toplam sonuç</label><output class="num" id="k-total">-</output><small>kapanmış işlemler, R</small></div>
+      <div class="kpi"><label>Toplam sonuç</label><output class="num" id="k-total">-</output><small>ajan biletleri, kapanmış, R</small></div>
       <div class="kpi"><label>Beklenti</label><output class="num" id="k-exp">-</output><small id="k-exp-note">işlem başına, R</small></div>
       <div class="kpi"><label>Kazanma oranı</label><output class="num" id="k-win">-</output><small id="k-win-note">-</small></div>
       <div class="kpi"><label>Profit factor</label><output class="num" id="k-pf">-</output><small>brüt kazanç / brüt kayıp</small></div>
@@ -392,10 +407,16 @@ dialog::backdrop { background: rgba(0,0,0,.62); }
     <div class="page" data-page="gecmis" hidden>
       <div class="title-row">
         <h1>Geçmiş</h1>
-        <p>Son 40 bilet: gönderilen, kapanan, iptal edilen ve süresi dolanlar.</p>
+        <p>Hesaptaki gerçekleşen kâr/zarar (Binance'ta elle yapılanlar ve kısmi kapanışlar dahil) ve ajanın son 40 bileti.</p>
       </div>
+    <section class="card" id="gerceklesen" aria-labelledby="h-realized">
+        <div class="card-head"><h2 id="h-realized">Borsada gerçekleşen kâr/zarar</h2><span id="realized-note">-</span></div>
+        <p class="notice realized-notice" id="realized-notice" hidden></p>
+        <div class="table-wrap" id="realized-wrap"></div>
+        <div class="totals" id="realized-totals"></div>
+    </section>
     <section class="card" id="biletler" aria-labelledby="h-tix">
-        <div class="card-head"><h2 id="h-tix">Son biletler</h2><span>son 40</span></div>
+        <div class="card-head"><h2 id="h-tix">Ajan biletleri</h2><span>son 40 · R sonuçları yalnız ajanın biletleri içindir</span></div>
         <div class="table-wrap" id="tix-wrap"></div>
     </section>
     </div>
@@ -867,7 +888,9 @@ function renderGoal(s) {
   const cur = "USDT";
   $("goal-equity").textContent = n2.format(g.equity) + " " + cur;
   $("goal-sub").textContent = `başlangıç ${n2.format(g.start_capital)} → hedef ${n2.format(g.target)} ${cur}`;
-  $("goal-note").textContent = (g.since ? `${g.since} tarihinden beri` : "tüm kapanmış işlemler") + " · sanal hesap";
+  const rz = s.realized || {};
+  const scope = rz.source === "borsa" ? "Binance hesabındaki tüm kapanışlar (elle ve kısmi dahil)" : "ajanın kapanan biletleri";
+  $("goal-note").textContent = (g.since ? `${g.since} tarihinden beri` : "tüm kapanmış işlemler") + " · " + scope + " · sanal hesap";
   const pct = Math.max(0, Math.min(100, g.progress_pct));
   $("goal-fill").style.width = pct + "%";
   $("goal-bar").setAttribute("aria-valuenow", String(Math.round(pct * 10) / 10));
@@ -875,8 +898,9 @@ function renderGoal(s) {
   facts.textContent = "";
   const fact = (label, value) => facts.append(el("span", {}, label + " ", el("b", { text: value })));
   fact("İlerleme", "%" + nf(1).format(g.progress_pct));
-  fact("Net K/Z", (g.pnl >= 0 ? "+" : "−") + n2.format(Math.abs(g.pnl)) + " " + cur);
-  fact("Kapanmış işlem", String(g.trades));
+  fact("Net K/Z", signedMoney(g.pnl));
+  if (rz.source === "borsa") fact("Komisyon + funding", signedMoney((rz.fees || 0) + (rz.funding || 0)));
+  fact("Kapanan ajan bileti", String(g.trades));
   fact("Beklenti", g.expectancy == null ? "-" : signedR(g.expectancy));
   fact("İşlem başına risk", "%" + n2.format(g.risk_pct));
   let needed;
@@ -884,6 +908,96 @@ function renderGoal(s) {
   else if (g.trades_needed == null) needed = g.trades ? "bu beklentiyle ulaşılamaz" : "henüz veri yok";
   else needed = "~" + g.trades_needed + " işlem" + (g.trades < 30 ? " (30 işlemden az veri, güvenilmez)" : "");
   fact("Hedefe tahmini", needed);
+  renderSteps(s);
+}
+
+function signedMoney(v) {
+  if (v == null || !isFinite(v)) return "-";
+  return (v > 0 ? "+" : v < 0 ? "−" : "") + n2.format(Math.abs(v)) + " USDT";
+}
+
+/* staircase: equity after each close, from the start capital toward the target */
+function renderSteps(s) {
+  const st = (s.realized || {}).steps;
+  const svg = $("steps-chart");
+  const W = svg.clientWidth || 640, H = 150, L = 8, R = 104, T = 12, B = 22;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.textContent = "";
+  const ns = "http://www.w3.org/2000/svg";
+  const add = (tag, attrs, text) => { const n = document.createElementNS(ns, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (text != null) n.textContent = text; svg.append(n); return n; };
+  if (!st) { $("steps-count").textContent = "-"; return; }
+  $("steps-count").textContent = `${st.closes} kapanış · ${st.wins} kazanç · ${st.losses} kayıp`;
+  const pts = (st.points || []).filter(p => p.equity != null && isFinite(p.equity));
+  const vals = pts.map(p => p.equity).concat([st.start]);
+  const all = st.target != null ? vals.concat([st.target]) : vals;
+  // Compounding reads best on a log scale (100 → 1000 is one decade); fall back to linear at or below zero.
+  const logScale = all.every(v => v > 0);
+  const f = v => logScale ? Math.log(v) : v;
+  let lo = Math.min(...vals.map(f)), hi = Math.max(...vals.map(f));
+  // While the steps cover little of the way, zoom on them and pin the target line to the top edge.
+  let pinned = false;
+  if (st.target != null) {
+    const t = f(st.target);
+    if (t <= hi || hi - lo >= 0.3 * (t - lo)) hi = Math.max(hi, t); else pinned = true;
+  }
+  if (hi - lo < 1e-9) { hi += 1; lo -= 1; }
+  const pad = (hi - lo) * 0.08;
+  lo -= pad; hi += pad;
+  const y = v => T + (hi - f(v)) / (hi - lo) * (H - T - B);
+  const x = i => L + (pts.length < 2 ? 0 : i / (pts.length - 1)) * (W - L - R);
+  add("line", { x1: L, x2: W - R, y1: y(st.start), y2: y(st.start), stroke: "#5a5e64", "stroke-width": 1 });
+  add("text", { x: W - R + 8, y: y(st.start) + 4 }, "başlangıç " + n2.format(st.start));
+  if (st.target != null) {
+    const ty = pinned ? T : y(st.target);
+    add("line", { x1: L, x2: W - R, y1: ty, y2: ty, stroke: "#c6f24e", "stroke-opacity": 0.6, "stroke-width": 1, "stroke-dasharray": "4 4" });
+    add("text", { x: W - R + 8, y: ty + 4 }, "hedef " + n2.format(st.target) + (pinned ? " ↑" : ""));
+  }
+  if (pts.length < 2) {
+    add("text", { x: L + 4, y: y(st.start) - 10 }, "Henüz kapanış yok. Her kapanış burada bir basamak olur.");
+    return;
+  }
+  let d = `M${x(0).toFixed(1)} ${y(pts[0].equity).toFixed(1)}`;
+  for (let i = 1; i < pts.length; i++) d += ` H${x(i).toFixed(1)} V${y(pts[i].equity).toFixed(1)}`;
+  add("path", { d, fill: "none", stroke: "#c6f24e", "stroke-width": 2, "stroke-linejoin": "round" });
+  for (let i = 1; i < pts.length; i++) {
+    const up = pts[i].equity >= pts[i - 1].equity;
+    add("circle", { cx: x(i), cy: y(pts[i].equity), r: 2.5, fill: up ? "#c6f24e" : "#e5484d" });
+  }
+  const last = pts[pts.length - 1];
+  const ly = y(last.equity) - 8 < T + 14 ? y(last.equity) + 16 : y(last.equity) - 8;  // keep clear of the target line
+  add("text", { x: x(pts.length - 1) - 6, y: ly, "text-anchor": "end", fill: "#ffffff" }, n2.format(last.equity));
+  if (pts[1].time) add("text", { x: L, y: H - 6 }, when(pts[1].time, true));
+  if (last.time) add("text", { x: W - R, y: H - 6, "text-anchor": "end" }, when(last.time, true));
+}
+
+const ORIGIN = { ajan: "Ajan", panel: "Panelden elle", borsa: "Binance'ta elle" };
+function renderRealized(s) {
+  const rz = s.realized || {};
+  $("realized-note").textContent = (rz.source === "borsa" ? "Binance hesabı" : "ajanın günlüğü")
+    + (rz.since ? ` · ${when(rz.since, true)} sonrası` : "");
+  const notice = $("realized-notice");
+  const message = rz.notice || (rz.source === "günlük"
+    ? "Bu liste ajanın günlüğünden: yalnız ajanın kapanan biletleri. Binance'ta elle yapılan ve kısmi kapanışları görmek için paneli 'tradeagent panel --live' ile açın."
+    : "");
+  notice.hidden = !message;
+  notice.textContent = message;
+  notice.className = "notice realized-notice" + (rz.notice ? " bad" : "");
+  const wrap = $("realized-wrap");
+  wrap.textContent = "";
+  wrap.append(table([
+    { label: "Zaman", get: c => when(c.time, true) },
+    { label: "Sembol", get: c => (c.symbol || "-").replace(/:.*$/, "") },
+    { label: "Kaynak", get: c => el("span", {}, ORIGIN[c.origin] || c.origin,
+      c.partial ? el("span", { class: "pill w", style: "margin-left:8px", text: "Kısmi" }) : null) },
+    { label: "Net K/Z", r: 1, get: c => el("span", { class: c.pnl > 0 ? "pnl-pos" : c.pnl < 0 ? "pnl-neg" : "", text: signedMoney(c.pnl) }) },
+  ], rz.closes || [], "Bu dönemde gerçekleşen kâr/zarar yok."));
+  const totals = $("realized-totals");
+  totals.textContent = "";
+  const total = (label, value) => totals.append(el("span", {}, label + " ", el("b", { text: signedMoney(value) })));
+  total("Kâr/zarar", rz.realized);
+  total("Komisyon", rz.fees);
+  total("Funding", rz.funding);
+  total("Net", rz.net);
 }
 
 function renderAwaiting(s) {
@@ -1203,12 +1317,13 @@ async function refresh() {
     if (changed("pos", s.open_tickets)) renderPositions(s);
     if (changed("feed", s.alerts)) renderFeed(s);
     if (changed("tix", s.recent_tickets)) renderTickets(s);
+    if (changed("realized", s.realized)) renderRealized(s);
     $("updated").textContent = "Panel güncellendi: " + when(s.generated_at) + " (10 sn'de bir yenilenir)";
   } catch (err) {
     problem("Panel verisi çizilemedi: " + err + ". Sayfayı yenileyin; sürerse paneli yeniden başlatın.");
   }
 }
-window.addEventListener("resize", () => { if (lastState) renderCurve(lastState); });
+window.addEventListener("resize", () => { if (lastState) { renderCurve(lastState); renderSteps(lastState); } });
 const PAGES = ["genel", "onay", "pozisyonlar", "bildirimler", "gecmis"];
 function route() {
   const wanted = (location.hash.match(/^#\/(\w+)/) || [])[1];
@@ -1218,7 +1333,7 @@ function route() {
     if (a.dataset.page === name) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   }
   window.scrollTo(0, 0);
-  if (name === "genel" && lastState) renderCurve(lastState);
+  if (name === "genel" && lastState) { renderCurve(lastState); renderSteps(lastState); }
   if (name === "pozisyonlar") refreshVenue();
 }
 window.addEventListener("hashchange", route);

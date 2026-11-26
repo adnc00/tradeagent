@@ -9,6 +9,12 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [
 - systemd servisleri: `tradeagent-watch` (Windows görevindeki `watch` komutunun aynısı) ve `tradeagent-panel` (yalnızca 127.0.0.1:8765); açılışta kendiliğinden başlar, çökünce 15 sn sonra yeniden başlar, kayıtlar journald'da. `deploy/update.sh` (güncelle ve yeniden başlat), `deploy/backup.sh` + günlük zamanlayıcı (journal yedeği, 14 gün).
 - Windows yardımcıları: `scripts/Send-ToServer.ps1` (ayarları ve journal'ı SSH ile yükler; sunucudaki journal'ın üzerine kendiliğinden yazmaz), `scripts/Open-ServerPanel.ps1` (sunucudaki paneli SSH tüneliyle açar), `scripts/Disable-LocalWatch.ps1` (bilgisayardaki izleme görevini kapatır).
 - Rehber: `docs/SUNUCU.md` (yeni başlayanlar için adım adım).
+- **Borsada gerçekleşen kâr/zarar** (Geçmiş sayfası): Binance hesabının gelir geçmişinden (gerçekleşen K/Z, komisyon, funding) her kapanış; kaynağı (Ajan / Panelden elle / Binance'ta elle) ve kısmi kapanış rozetiyle, altında Kâr/zarar, Komisyon, Funding ve Net toplamları. Borsa okunamazsa ajanın günlüğü gösterilir ve nedeni yazılır.
+- **Adım adım ilerleme** (Hedef kartı): her kapanıştan sonraki sermayeyi basamak basamak çizen küçük grafik, başlangıç ve hedef çizgileri, "N kapanış · K kazanç · Z kayıp" özeti.
+
+### Değişti
+- Sanal hesap (hedef), god mode sermayesi ve hedef ilerlemesi artık yalnız ajanın biletlerini değil, hesaptaki tüm gerçekleşen kâr/zararı sayar: Binance'ta elle yapılan işlemler, kısmi kapanışlar, komisyon ve funding dahil. Borsa bu bilgiyi veremezse eskisi gibi ajanın günlüğü kullanılır.
+- R tabanlı istatistikler "ajan biletleri" olarak etiketlendi; Geçmiş'teki bilet listesi "Ajan biletleri" oldu.
 
 ## [0.11.0] - 2026-11-26
 

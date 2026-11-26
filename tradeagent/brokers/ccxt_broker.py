@@ -39,7 +39,16 @@ from typing import Any
 import ccxt
 import pandas as pd
 
-from tradeagent.brokers.base import Balance, Broker, BrokerError, OrderResult, OrderStateUnknown, Position, TicketResult
+from tradeagent.brokers.base import (
+    Balance,
+    Broker,
+    BrokerError,
+    IncomeEvent,
+    OrderResult,
+    OrderStateUnknown,
+    Position,
+    TicketResult,
+)
 from tradeagent.brokers.data import fetch_ccxt
 from tradeagent.models import OrderTicket, Side
 from tradeagent.risk import is_positive
@@ -48,6 +57,9 @@ LIVE_CRYPTO_EXCHANGE = "binanceusdm"
 _LEG_SUFFIX = {"stop": "s", "take_profit": "t", "entry": "e"}
 _CONDITIONAL_ROLES = ("stop", "take_profit")
 _OPEN_STATUSES = ("open", "new", "partially_filled")
+# Binance income types that are P&L; transfers, deposits and bonuses are not.
+_INCOME_KINDS = {"REALIZED_PNL": "realized", "COMMISSION": "fee", "FUNDING_FEE": "funding"}
+_SETTLE_ASSET = "USDT"
 
 
 def api_key_names(exchange_id: str) -> tuple[str, str]:
@@ -102,6 +114,10 @@ class _LegRejected(Exception):
 
 
 class CcxtBroker(Broker):
+    _INCOME_PAGE = 1000  # Binance's maximum rows per income request
+    _INCOME_MAX_PAGES = 50
+    _INCOME_TTL = 30.0  # seconds; the panel and sizing ask often, previews must stay fast
+
     def __init__(
         self,
         exchange_id: str,
@@ -145,6 +161,7 @@ class CcxtBroker(Broker):
             self.environment = "CANLI (gerçek para)"
         self._allowlist = tuple(s for s in allowlist if "/" in s)
         self._markets_loaded = False
+        self._income_cache: dict[int, tuple[float, list[IncomeEvent]]] = {}
 
     def __repr__(self) -> str:
         return f"CcxtBroker(name={self.name!r}, environment={self.environment!r})"
@@ -583,6 +600,54 @@ class CcxtBroker(Broker):
                 reason = name
         closed_at = datetime.fromtimestamp(last_exit["timestamp"] / 1000.0, UTC)
         return TicketResult("closed", pnl=pnl - fees, exit_price=exit_price, exit_reason=reason, closed_at=closed_at)
+
+    def realized_income(self, since: datetime) -> list[IncomeEvent]:
+        """Realized P&L, commissions and funding of the whole account (``/fapi/v1/income``).
+
+        Transfers, bonuses and every other income type are not P&L and are left out,
+        as are lines in another asset than the settlement currency (e.g. BNB fees).
+        Results are cached for ``_INCOME_TTL`` seconds per start moment.
+        """
+        start = int(since.timestamp() * 1000)
+        now = time.monotonic()
+        cached = self._income_cache.get(start)
+        if cached is not None and now - cached[0] < self._INCOME_TTL:
+            return list(cached[1])
+        try:
+            if not self._markets_loaded:
+                self._exchange.load_markets()
+                self._markets_loaded = True
+            rows: list[dict[str, Any]] = []
+            cursor = start
+            for _ in range(self._INCOME_MAX_PAGES):
+                page = self._exchange.fapiPrivateGetIncome({"startTime": cursor, "limit": self._INCOME_PAGE})
+                rows.extend(page)
+                if len(page) < self._INCOME_PAGE:
+                    break
+                cursor = max(int(r["time"]) for r in page) + 1
+            events = []
+            for raw in rows:
+                kind = _INCOME_KINDS.get(str(raw.get("incomeType")))
+                if kind is None or str(raw.get("asset")) != _SETTLE_ASSET:
+                    continue
+                market_id = str(raw.get("symbol") or "")
+                events.append(
+                    IncomeEvent(
+                        time=datetime.fromtimestamp(int(raw["time"]) / 1000.0, UTC),
+                        symbol=self._exchange.safe_symbol(market_id, None, None, "swap") if market_id else None,
+                        kind=kind,
+                        amount=float(raw["income"]),
+                        trade_id=str(raw["tradeId"]) if raw.get("tradeId") not in (None, "") else None,
+                        asset=_SETTLE_ASSET,
+                    )
+                )
+        except ccxt.BaseError as exc:
+            raise BrokerError(f"Borsanın kâr/zarar geçmişi okunamadı: {exc}") from exc
+        except (KeyError, TypeError, ValueError) as exc:
+            raise BrokerError(f"Borsanın kâr/zarar geçmişi anlaşılamadı: {exc}") from exc
+        events.sort(key=lambda e: e.time)
+        self._income_cache[start] = (now, events)
+        return list(events)
 
     def cancel_entry(self, ticket: OrderTicket) -> str | None:
         """Cancel an unfilled entry; then drop its legs, unless a position exists (it filled meanwhile)."""
