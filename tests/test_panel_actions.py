@@ -110,7 +110,7 @@ def test_execute_with_onay_sends_the_bracket(server, config_path):
     ticket_id = scanned_ticket_id(config_path)
     code, body = post(server, "/api/execute", {"ticket_id": ticket_id, "confirm": "ONAY"})
     assert code == 200 and body["status"] == "sent"
-    assert {o["role"] for o in body["orders"]} == {"entry", "stop", "take_profit"}
+    assert {o["role"] for o in body["orders"]} == {"entry", "stop", "tp1", "take_profit"}  # staged take-profit
     assert ticket_status(config_path, ticket_id) == "submitted"
     journal = Journal(load_config(config_path).journal_path)
     try:

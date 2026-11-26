@@ -57,13 +57,23 @@ class PaperConfig:
 
 @dataclass(frozen=True, slots=True)
 class ExecutionConfig:
-    """Stale-ticket guard used by ``execute`` before and right after the confirmation."""
+    """Stale-ticket guard used by ``execute`` before and right after the confirmation, and the
+    staged take-profit: ``partial_exit_pct`` % of the position closes at ``partial_exit_r`` R
+    (0 = off), then the stop moves to break-even when ``breakeven_after_partial``."""
 
     ticket_max_deviation_pct: float = 0.5
     ticket_max_age_minutes: int = 60
     entry_expiry_minutes: int = 120
+    partial_exit_pct: float = 50.0
+    partial_exit_r: float = 1.0
+    breakeven_after_partial: bool = True
 
     def __post_init__(self) -> None:
+        pct = self.partial_exit_pct
+        if not (math.isfinite(pct) and (pct == 0 or 10 <= pct <= 90)):
+            raise ValueError(f"partial_exit_pct 0 (kapalı) ya da 10 ile 90 arasında olmalı (verilen {pct!r})")
+        if not (math.isfinite(self.partial_exit_r) and 0.3 <= self.partial_exit_r <= 5):
+            raise ValueError(f"partial_exit_r 0.3 ile 5 arasında olmalı (verilen {self.partial_exit_r!r})")
         if not 5 <= self.entry_expiry_minutes <= 10080:
             raise ValueError(f"entry_expiry_minutes 5 ile 10080 arasında olmalı (verilen {self.entry_expiry_minutes!r})")
         deviation = self.ticket_max_deviation_pct

@@ -66,8 +66,9 @@ def test_scan_ticket_piped_onay_paper_fill_and_stats(tmp_path):
 
     broker = PaperBroker(cfg.paper_state_path)
     fills = [fill for candle in follow_through_candles() for fill in broker.feed_candle("BTC/USDT", candle)]
-    assert [f.kind for f in fills] == ["entry", "take_profit"]
-    assert fills[-1].r > 1.5
+    # staged take-profit (default): half at 1R, the rest at the target
+    assert [f.kind for f in fills] == ["entry", "tp1", "take_profit"]
+    assert broker.brackets[0].r > 1.0 and broker.brackets[0].exit_reason == "take_profit"
 
     stats = run_cli(config, "stats")
     assert stats.returncode == 0, stats.stderr

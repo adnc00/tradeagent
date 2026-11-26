@@ -17,7 +17,8 @@ from typing import Any
 
 from tradeagent import cli
 from tradeagent.brokers.data import market_type
-from tradeagent.explain import explain
+from tradeagent.exits import plan_for_ticket
+from tradeagent.explain import explain, tr
 from tradeagent.journal import USER_PREFIX, Journal
 from tradeagent.models import OrderTicket
 from tradeagent.risk import ticket_metrics
@@ -110,7 +111,9 @@ def _preview_body(
 ) -> dict[str, Any]:
     metrics = ticket_metrics(prepared, state.equity, cfg.risk.mmr)
     gain = metrics.rr * metrics.risk_amount if metrics.rr is not None else None
+    partial = plan_for_ticket(prepared, cfg, broker)
     return {
+        "facts": [["Kademeli kâr", _staged_fact(prepared, partial)]],
         "ticket": _ticket_dict(prepared),
         "metrics": {
             "notional": metrics.notional,
@@ -127,8 +130,16 @@ def _preview_body(
         "account": {"broker": broker.name, "environment": broker.environment, "real_money": not getattr(broker, "is_demo", False)},
         "reasons": reasons,
         "warnings": warnings or [],
-        "explanation": explain(prepared, setup),
+        "explanation": explain(prepared, setup, partial=partial),
     }
+
+
+def _staged_fact(ticket: OrderTicket, partial) -> str:
+    """One line for the preview: how the target is reached step by step (or that it is one step)."""
+    if partial is None:
+        return "yok: pozisyon hedefte tek seferde kapanır"
+    text = f"%{tr(partial.pct)} @ {tr(partial.tp1_price)} ({tr(partial.r)}R) · kalan @ {tr(ticket.take_profit)}"
+    return text + (" · sonra stop girişe" if partial.move_stop else "")
 
 
 def preview(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:

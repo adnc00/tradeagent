@@ -31,7 +31,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from tradeagent import god, notify, panel, universe
+from tradeagent import exits, god, notify, panel, universe
 from tradeagent.explain import explain
 from tradeagent.brokers.base import Broker, BrokerError, OrderResult, OrderStateUnknown
 from tradeagent.brokers.data import DERIVATIVE_EXCHANGES, MarketData, asset_class, market_type
@@ -123,6 +123,7 @@ def paper_broker(cfg: Config) -> PaperBroker:
         initial_equity=cfg.paper.equity,
         market_data=data,
         sync_timeframe=cfg.paper.sync_timeframe,
+        partial_exit=cfg.execution,
     )
 
 
@@ -140,7 +141,9 @@ def make_broker(cfg: Config, symbol: str, live_flag: bool) -> Broker:
     if kind == "crypto":
         from tradeagent.brokers import ccxt_broker
 
-        return ccxt_broker.CcxtBroker(cfg.crypto.exchange, testnet=cfg.crypto.testnet, allowlist=cfg.risk.allowlist)
+        return ccxt_broker.CcxtBroker(
+            cfg.crypto.exchange, testnet=cfg.crypto.testnet, allowlist=cfg.risk.allowlist, partial_exit=cfg.execution
+        )
     from tradeagent.brokers import alpaca_broker
 
     return alpaca_broker.AlpacaBroker(paper=cfg.alpaca.paper)
@@ -157,7 +160,9 @@ def account_brokers(cfg: Config, live_flag: bool) -> list[Broker]:
     for label, build in (
         (
             "kripto",
-            lambda: ccxt_broker.CcxtBroker(cfg.crypto.exchange, testnet=cfg.crypto.testnet, allowlist=cfg.risk.allowlist),
+            lambda: ccxt_broker.CcxtBroker(
+                cfg.crypto.exchange, testnet=cfg.crypto.testnet, allowlist=cfg.risk.allowlist, partial_exit=cfg.execution
+            ),
         ),
         ("Alpaca", lambda: alpaca_broker.AlpacaBroker(paper=cfg.alpaca.paper)),
     ):
@@ -214,7 +219,10 @@ def reconcile_live_tickets(broker: Broker, journal: Journal) -> None:
             apply_result(journal, ticket, venue_result(broker, journal, ticket))
 
 
-_EXIT_TR = {"stop": "stop", "take_profit": "take-profit", "close": "piyasa/elle kapanış"}
+_EXIT_TR = {
+    "stop": "stop", "take_profit": "take-profit", "close": "piyasa/elle kapanış",
+    "partial": "kademeli kâr: bir kısmı erken kârla, kalanı girişteki stopla",
+}
 
 
 def venue_result(broker: Broker, journal: Journal, ticket: OrderTicket):
@@ -1109,6 +1117,83 @@ def mark_filled(broker: Broker, journal: Journal) -> None:
             journal.set_ticket_status(ticket.id, "open", note="giriş doldu (borsada pozisyon var)")
 
 
+_PARTIAL_WAIT = "eski stop yerinde"
+
+
+def manage_partials(broker: Broker, journal: Journal, cfg: Config, channels: list) -> None:
+    """Once a ticket's first take-profit (tp1) has filled: move its stop to break-even (entry plus the
+    round-trip fees) for the remaining quantity, once, and tell the user. Never raises."""
+    finder = getattr(broker, "partial_fill", None)
+    if finder is None:
+        return
+    try:
+        held = {p.symbol: p for p in broker.get_positions()}
+        tickets = [t for t in journal.open_tickets(broker.name) if t.status == "open" and t.symbol in held]
+    except Exception as exc:  # housekeeping: the next wake-up tries again
+        print(f"Uyarı: kademeli kâr kontrolü yapılamadı ({exc}).")
+        return
+    for ticket in tickets:
+        try:
+            if journal.partial_done(ticket.id):
+                continue
+            fill = finder(ticket)
+            if fill is not None:
+                _handle_partial(broker, journal, cfg, channels, ticket, held[ticket.symbol], fill)
+        except Exception as exc:  # one ticket's problem never stops the watch
+            print(f"Uyarı: {ticket.id} kademeli kâr adımı yapılamadı ({exc}).")
+
+
+def _handle_partial(
+    broker: Broker, journal: Journal, cfg: Config, channels: list, ticket: OrderTicket, position,
+    fill: tuple[float, float],
+) -> None:
+    qty, price = fill
+    sign, symbol = ticket.side.sign, ticket.symbol
+    realized = (price - ticket.entry) * qty * sign - qty * (price + ticket.entry) * ticket.fee_rate
+    taken = f"{num(qty)} adet {num(price)} fiyatından kapandı, {num(position.qty)} adet açık"
+    head = (
+        f"Pozisyonun bir kısmı hedefe giderken kârla kapandı: {taken}.\n"
+        f"Cebe giren kâr (komisyon sonrası, yaklaşık): {realized:+,.2f} {quote_currency(symbol)}"
+    )
+    title = f"Kısmi kâr alındı: {symbol}"
+    if not cfg.execution.breakeven_after_partial:
+        if journal.mark_partial(ticket.id, f"kısmi kâr alındı: {taken}; stop ayar gereği yerinde bırakıldı"):
+            _send(channels, notify.Alert(title, f"{head}\nStop yerinde bırakıldı (ayar: breakeven_after_partial: false)."))
+        return
+    raw_level = exits.breakeven_price(ticket, ticket.fee_rate)
+    _, level, _ = broker.normalize_prices(symbol, ticket.side, ticket.entry, raw_level, [])  # rounded toward profit
+    stops = [o.price for o in broker.get_open_orders(symbol) if o.role == "stop" and o.price is not None]
+    if stops and all((stop - level) * sign >= 0 for stop in stops):  # never loosen a stop the user already raised
+        if journal.mark_partial(ticket.id, f"kısmi kâr alındı: {taken}; stop zaten girişte ya da daha iyi"):
+            _send(channels, notify.Alert(
+                title, f"{head}\nStop zaten girişte ya da daha iyi bir yerde; kalan pozisyon zarar etmez.",
+            ))
+        return
+    reference = position.mark_price or broker.get_price(symbol)
+    problem = None
+    if (reference - level) * sign <= 0:  # the new stop would trigger at once (Binance -2021)
+        problem = f"fiyat ({num(reference)}) giriş seviyesinin ({num(level)}) {'altında' if sign > 0 else 'üstünde'}"
+    else:
+        try:
+            broker.set_protection(symbol, stop=level, take_profit=None)
+        except BrokerError as exc:
+            problem = f"borsa yeni stopu kabul etmedi ({exc})"
+    if problem is None:
+        journal.mark_partial(ticket.id, f"kısmi kâr alındı: {taken}; stop girişe çekildi: {num(level)}")
+        _send(channels, notify.Alert(
+            title,
+            f"{head}\nStop girişe çekildi; kalan pozisyon artık zarar etmez (komisyon dahil).\nYeni stop: {num(level)}",
+        ))
+        return
+    if _PARTIAL_WAIT in journal.get_ticket_notes(ticket.id):
+        return  # already told; the move is retried every wake-up
+    journal.add_ticket_note(ticket.id, f"kısmi kâr alındı: {taken}; stop taşınamadı: {problem}; {_PARTIAL_WAIT}")
+    _send(channels, notify.Alert(title, (
+        f"{head}\nStop henüz girişe çekilemedi: {problem}. Güvenlik için {_PARTIAL_WAIT}; "
+        "fiyat girişin ötesine geçince tekrar denenecek."
+    )))
+
+
 _GOD_STOP_TR = {
     "brake": "iflas freni: ayrılan sermaye tabanın altına düştü",
     "lock": "kâr kilidi: hedeften sonra kâr tabanına geri düşüldü",
@@ -1223,6 +1308,7 @@ def watch_cycle(args: argparse.Namespace, cfg: Config, journal: Journal, channel
     for broker in [b for key, b in brokers.items() if key != "paper"]:
         refresh(broker, journal)
         mark_filled(broker, journal)
+        manage_partials(broker, journal, cfg, channels)
         record_equity(broker, journal, cfg.goal)
         god_check(cfg, broker, journal, channels)
         cleaner = getattr(broker, "cancel_orphans", None)
@@ -1255,7 +1341,7 @@ def watch_cycle(args: argparse.Namespace, cfg: Config, journal: Journal, channel
             mmr=cfg.risk.mmr,
             stats=stats,
             narrative=setup.narrative,
-            explanation=explain(current, setup),
+            explanation=explain(current, setup, partial=exits.plan_for_ticket(current, cfg, broker)),
             killzone=setup.killzone,
             valid_minutes=cfg.execution.ticket_max_age_minutes,
         )
