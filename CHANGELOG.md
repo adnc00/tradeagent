@@ -2,6 +2,15 @@
 
 Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [SemVer](https://semver.org/lang/tr/).
 
+## [0.12.0] - 2026-11-27
+
+### Eklendi
+- Grafikte kurulumun gerekçesi çizilir: süpürülen likidite (sarı kesikli, süpürmenin ucunda halka), yön değişimi (MSS, mor kesikli), FVG kutusu, giriş, stop, hedef, varsa kısmi kâr ve likidasyon; sağda kırmızı risk ve yeşil kazanç alanı. Grafiğin altında her işaretin tek satırlık açıklaması ve "Çizimleri göster" kutusu. Pozisyonlar sayfasındaki grafik de bu çizimleri kullanır.
+- `/api/candles` isteğe bağlı `ticket_id` alır ve biletin seviyelerini (`levels`) döndürür.
+
+### Değişti
+- God mode anahtarı yeniden tasarlandı: saydam bir kutuda solda insan (normal), sağda şeytan (god) simgesi; açıkken parlak kırmızı. Yanında "Normal" / "GOD" yazısı.
+
 ## [0.11.0] - 2026-11-26
 
 ### Eklendi

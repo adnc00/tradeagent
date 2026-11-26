@@ -392,6 +392,36 @@ def protect(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
     return {"orders": _orders(legs)}
 
 
+def _chart_levels(cfg, ticket_id: object) -> dict[str, Any] | None:
+    """The price levels the dialog chart draws for a ticket: its orders and, for a scanned ticket, the
+    setup's reasoning (swept liquidity, market structure shift, fair value gap). ``None`` when the
+    journal has no such ticket. A ``tp1`` key (partial take-profit) is left for the staged exit to add."""
+    from tradeagent.explain import _LEVEL_TR
+    from tradeagent.risk import liquidation_price
+
+    journal = Journal(cfg.journal_path)
+    try:
+        ticket = journal.get_ticket(str(ticket_id or "").strip().lower())
+        if ticket is None:
+            return None
+        setup = _setup_of(journal, ticket)
+    finally:
+        journal.close()
+    levels: dict[str, Any] = {
+        "entry": ticket.entry, "stop": ticket.stop, "target": ticket.take_profit, "side": ticket.side.value,
+    }
+    if ticket.market == "futures" and ticket.leverage >= 1:
+        levels["liquidation"] = liquidation_price(ticket.entry, ticket.leverage, ticket.side, cfg.risk.mmr)
+    if setup is not None:
+        levels.update({
+            "sweep_level": setup.sweep_level, "sweep_extreme": setup.sweep_extreme, "sweep_kind": setup.sweep_kind,
+            "sweep_name": _LEVEL_TR.get(setup.sweep_kind, setup.sweep_kind),
+            "mss_level": setup.mss_level, "mss_at": int(setup.mss_at.timestamp() * 1000),
+            "fvg_top": setup.fvg_top, "fvg_bottom": setup.fvg_bottom,
+        })
+    return levels
+
+
 def candles(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
     symbol = _symbol(body)
     timeframe = str(body.get("timeframe") or "15m")
@@ -405,7 +435,12 @@ def candles(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
         [int(ts.timestamp() * 1000), float(r.open), float(r.high), float(r.low), float(r.close)]
         for ts, r in frame.tail(120).iterrows()
     ]
-    return {"symbol": symbol, "timeframe": timeframe, "candles": rows}
+    out: dict[str, Any] = {"symbol": symbol, "timeframe": timeframe, "candles": rows}
+    if body.get("ticket_id"):
+        levels = _chart_levels(cfg, body.get("ticket_id"))
+        if levels is not None:
+            out["levels"] = levels
+    return out
 
 
 # --- god mode ------------------------------------------------------------------------------------------------
