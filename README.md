@@ -7,7 +7,8 @@
 
 | Klasör / dosya | Görevi |
 |---|---|
-| `tradeagent/cli.py` | Komutlar: `scan`, `plan`, `execute`, `positions`, `kill`, `stats`, `risk-calc`, `watch`, `panel`, `check`, `notify-test`, `telegram-chatid` |
+| `tradeagent/cli.py` | Komutlar: `scan`, `plan`, `execute`, `positions`, `kill`, `stats`, `risk-calc`, `watch`, `panel`, `check`, `notify-test`, `telegram-chatid`, `telegram-bot` |
+| `tradeagent/telegram_bot.py` | Telegram Onayla/Reddet düğmeleri ve `/durum`, `/godkapat` komutları (yalnızca kendi hesabınızdan) |
 | `tradeagent/notify.py` | Bildirim metni ve kanallar: konsol, Telegram, Windows bildirimi, panel kaydı |
 | `tradeagent/universe.py` | `--universe`: borsadaki tüm pariteler, hacme göre |
 | `tradeagent/panel.py`, `panel.html` | Salt okunur canlı panel (yerel web sunucusu) |
@@ -169,7 +170,9 @@ tradeagent watch --symbols BTC/USDT --once
 
 Adım adım rehber: [docs/TELEGRAM.md](docs/TELEGRAM.md). Kısaca: @BotFather'da `/newbot` ile token alın ve `.env` dosyasına `TELEGRAM_BOT_TOKEN` olarak yazın. Bota bir mesaj gönderip `tradeagent telegram-chatid` komutuyla chat id'nizi bulun ve `TELEGRAM_CHAT_ID` olarak yazın. Son olarak `tradeagent notify-test` ile deneme mesajı gönderin.
 
-Bot yalnızca **mesaj gönderir**; Telegram'dan gelen hiçbir mesaj emir onaylayamaz. Token'ı kimseyle paylaşmayın. Windows masaüstü bildirimi kendiliğinden açıktır; kapatmak için `--no-desktop`.
+**Telefondan onay:** onay bekleyen her fırsat mesajının altında **✅ Onayla** ve **✖ Reddet** düğmeleri olur; `watch` bunları kendisi dinler. Onayla, paneldeki Onayla ile aynı kontrolleri yapıp emri gönderir ve sonucu ("✅ Emir gönderildi" ya da "❌ Gönderilemedi" ve nedenleri) mesaja cevap olarak yazar; Reddet bileti kapatır. Düğmelere yalnızca `TELEGRAM_CHAT_ID`'deki kendi hesabınız basabilir; başkasına "Yetkisiz" denir. Bota `/durum` (bakiye, hedef, açık pozisyonlar, god mode, bekleyen biletler) ve `/godkapat` yazabilirsiniz; god mode Telegram'dan açılamaz. Botu yalnızca bir yerde çalıştırın; ayrı servis için `tradeagent telegram-bot` ve `watch --no-telegram-bot`. Düğmeleri kapatmak için `.env`: `TELEGRAM_APPROVALS=false`. Ayrıntılar: [docs/TELEGRAM.md](docs/TELEGRAM.md#7-telefondan-onay-onayla--reddet).
+
+Token'ı kimseyle paylaşmayın. Windows masaüstü bildirimi kendiliğinden açıktır; kapatmak için `--no-desktop`.
 
 ### Bilgisayar açılınca kendiliğinden başlasın (Görev Zamanlayıcı)
 
@@ -244,6 +247,7 @@ tradeagent check            # ayarlar, anahtarlar (değerleri gösterilmez), Tel
 tradeagent check --live     # ayrıca demo/canlı hesaba bağlanıp bakiyeyi okur
 tradeagent notify-test      # tüm kanallara örnek bildirim
 tradeagent telegram-chatid  # botunuza yazan sohbetlerin chat id'leri
+tradeagent telegram-bot     # yalnızca Telegram Onayla/Reddet düğmelerini dinler (ayrı servis; --live ile canlı/demo hesap)
 ```
 
 ### Tarayıcı kuralı (long; short bunun aynasıdır)

@@ -24,6 +24,11 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [
 - `/api/candles` isteğe bağlı `ticket_id` alır ve biletin seviyelerini (`levels`) döndürür.
 
 - God mode anahtarı yeniden tasarlandı: saydam bir kutuda solda insan (normal), sağda şeytan (god) simgesi; açıkken parlak kırmızı. Yanında "Normal" / "GOD" yazısı.
+- **Telegram'dan onay**: onay bekleyen her fırsat mesajının altında **✅ Onayla** / **✖ Reddet** düğmeleri. Onayla, panelin tek tık onayıyla aynı yoldan gönderir (aynı hesap, sert kurallar, bayat bilet ve gönderim öncesi son kontrol); sonuç mesaja cevap olarak gelir. Yalnızca `TELEGRAM_CHAT_ID`'deki kendi hesabınızın basışı işlenir, başkasına "Yetkisiz" denir. Aynı bilet iki kez gönderilmez (watch ile ortak kilit + journal'da son durum kontrolü). Başka yoldan sonuçlanan biletlerin düğmeleri kendiliğinden kalkar. Gerçek para hesabındaki fırsatların başlığında "GERÇEK PARA" yazar.
+- Bot komutları: `/durum` (özsermaye, hedef sermayesi, açık pozisyonlar, god mode, bekleyen biletler) ve `/godkapat`. God mode'u açan bir Telegram komutu yoktur.
+- `tradeagent telegram-bot [--live]`: yalnızca düğmeleri dinler (ayrı servis veya deneme); `watch --no-telegram-bot` ile birlikte kullanılır. `.env`: `TELEGRAM_APPROVALS=false` düğmeleri kapatır.
+
+- `watch`, Telegram tanımlıysa düğmeleri kendisi dinler (`--once` hariç). Aynı bot iki yerde dinlenirse açık bir uyarı yazılır ve yeniden denenir.
 
 ## [0.11.0] - 2026-11-26
 

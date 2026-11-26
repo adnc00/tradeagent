@@ -1,8 +1,8 @@
 # Telegram bildirim kurulumu
 
-Bu kurulumdan sonra ajan her yeni fırsatı, otomatik gönderilen demo emirlerini, dolan girişleri, kapanan işlemleri ve hataları telefonunuza mesaj olarak gönderir. Kurulum yaklaşık 5 dakika sürer.
+Bu kurulumdan sonra ajan her yeni fırsatı, otomatik gönderilen demo emirlerini, dolan girişleri, kapanan işlemleri ve hataları telefonunuza mesaj olarak gönderir. Onay bekleyen her fırsatın altında **✅ Onayla** ve **✖ Reddet** düğmeleri olur: bilgisayar başında olmasanız da telefondan onay verebilirsiniz (ayrıntılar: [7. adım](#7-telefondan-onay-onayla--reddet)). Kurulum yaklaşık 5 dakika sürer.
 
-> Bot yalnızca **mesaj gönderir**. Telegram'dan bota yazdığınız hiçbir şey emir açamaz, kapatamaz veya onaylayamaz. Gerçek para emri her zaman bilgisayardaki terminalde `ONAY` yazılarak verilir.
+> Düğmelere yalnızca **sizin Telegram hesabınız** basabilir (`TELEGRAM_CHAT_ID`). Başka biri basarsa bot "Yetkisiz" der ve hiçbir şey yapmaz. Onayla, paneldeki Onayla ile aynı kontrolleri yapar. God mode Telegram'dan açılamaz; yalnızca kapatılabilir (`/godkapat`).
 
 ## 1. Botu oluşturun (@BotFather)
 
@@ -68,6 +68,39 @@ python -m tradeagent.cli check
 
 `Telegram : tanımlı` görmelisiniz. Bu komut anahtarların değerlerini hiçbir zaman ekrana yazmaz.
 
+## 7. Telefondan onay: Onayla / Reddet
+
+`watch` çalışırken onay bekleyen her fırsat mesajının altında iki düğme çıkar:
+
+- **✅ Onayla**: emri, paneldeki **Onayla** düğmesiyle *tamamen aynı yoldan* gönderir. Aynı hesap seçilir; bilet borsanın kurallarına göre yuvarlanır ve bakiyenize göre yeniden boyutlanır; sert kurallar (stop yok ya da yanlış tarafta, fiyat stop'u zaten geçmiş, borsa minimumları) yine engeller ve gönderimden hemen önce her şey bir kez daha kontrol edilir. Sonuç mesaja cevap olarak gelir: `✅ Emir gönderildi ...` (giriş, stop, hedef, miktar, risk) ya da `❌ Gönderilemedi:` ve nedenleri.
+- **✖ Reddet**: bileti kapatır, hiçbir emir gönderilmez (paneldeki Reddet ile aynı).
+
+Basıldıktan sonra düğmeler mesajdan kalkar. Bilet başka bir yoldan sonuçlandıysa (panelden onaylandı, reddedildi ya da süresi doldu) düğmeler birkaç saniye içinde kendiliğinden kalkar; eski bir düğmeye basarsanız "Bu bilet artık beklemiyor" cevabı gelir. Aynı bilete iki kez basmak, ya da siz basarken ajanın aynı bileti göndermesi, **asla iki emir açmaz**.
+
+Gerçek para hesabındaki fırsatların başlığında **GERÇEK PARA** yazar; bu düğmeye basmak gerçek parayla emir gönderir.
+
+Bota yazabileceğiniz komutlar:
+
+| Komut | Ne yapar |
+|---|---|
+| `/durum` | Özsermaye, hedef sermayesi (hedef açıksa), açık pozisyon sayısı, god mode açık mı, onay bekleyen biletler |
+| `/godkapat` | God mode'u kapatır; ajan yeniden her işlem için onay bekler. Açık pozisyonlar ve stopları yerinde kalır. |
+
+God mode'u **açan** bir Telegram komutu bilerek yoktur; açmak yalnızca bilgisayardaki panelden yapılır.
+
+### Botu yalnızca bir yerde çalıştırın
+
+Düğmeleri `watch` kendisi dinler (ayrı bir şey başlatmanız gerekmez). Aynı bot iki yerde dinlenirse (ör. hem bu bilgisayarda hem bir sunucuda) Telegram ikisini de reddeder ve kayıtta şu satır görünür: *"Bu bot başka bir bilgisayarda/sunucuda da çalışıyor; yalnızca bir yerde çalıştırın"*. Birini kapatın.
+
+Düğmeleri ayrı bir servis olarak dinlemek isterseniz (ör. sunucuda `watch` ile yan yana):
+
+```powershell
+python -m tradeagent.cli telegram-bot --live
+python -m tradeagent.cli watch --universe --live --no-telegram-bot
+```
+
+`watch --once` (Görev Zamanlayıcı) düğmeleri dinlemez; o kullanımda `telegram-bot` komutunu ayrıca çalıştırın. Düğmeleri tamamen kapatmak için `.env` dosyasına `TELEGRAM_APPROVALS=false` yazın; o zaman mesajlar düğmesiz gelir.
+
 ## Sorun giderme
 
 | Belirti | Neden ve çözüm |
@@ -78,9 +111,13 @@ python -m tradeagent.cli check
 | `Forbidden: bot was blocked by the user` | Botu engellemişsiniz. Sohbeti açıp **Engeli kaldır** deyin. |
 | `gönderilemedi (URLError ...)` | İnternet bağlantısı veya güvenlik duvarı `api.telegram.org` adresini engelliyor. |
 | Mesaj gelmiyor ama hata da yok | `.env` dosyası `config.yaml` ile aynı klasörde mi? Dosyayı kaydettiniz mi? `check` ile kontrol edin. |
+| Düğmeler çıkmıyor | `TELEGRAM_APPROVALS=false` mı? `TELEGRAM_CHAT_ID` bir grup numarası mı (eksiyle başlar)? Onay yalnızca kendi özel sohbetinizden verilir. Otomatik gönderilen (demo otomatik, god mode) emirlerde düğme olmaz. |
+| Düğmeye basınca bir şey olmuyor | `watch` (ya da `telegram-bot`) çalışmıyor; ya da `watch --once` kullanıyorsunuz. Bilgisayar kapalıysa düğmeler cevapsız kalır. |
+| Kayıtta "başka bir bilgisayarda/sunucuda da çalışıyor" | Aynı bot iki yerde dinleniyor; birini kapatın (yukarıdaki 7. adım). |
 
 ## Güvenlik
 
-- Token sızdıysa BotFather'da `/revoke` ile hemen yenileyin ve `.env` dosyasını güncelleyin.
+- Token sızdıysa BotFather'da `/revoke` ile hemen yenileyin ve `.env` dosyasını güncelleyin. Token'ı bilen biri botu dinleyebilir ama düğmeler yine yalnızca sizin hesabınızdan gelen basışlarda çalışır.
+- Telefonunuzu kilitli tutun: Telegram'ınızı açabilen biri **Onayla**'ya da basabilir.
 - `.env` dosyası `.gitignore` sayesinde GitHub'a gönderilmez.
 - Bildirimler fiyat, miktar ve bakiye bilgisi içerir. Botu bir gruba eklemeyin; yalnızca kendi özel sohbetinizi kullanın.
