@@ -290,12 +290,56 @@ def refresh(broker: Broker, journal: Journal) -> None:
         reconcile_live_tickets(broker, journal)
 
 
+# Without a goal start date the venue's income history is read this far back (Binance keeps ~3 months).
+INCOME_LOOKBACK = timedelta(days=90)
+
+
+@dataclass(frozen=True, slots=True)
+class RealizedSummary:
+    """Net realized result of an account: ``net`` = ``realized`` + ``fees`` + ``funding`` (signed).
+
+    ``source`` is ``borsa`` (the venue's income history: every trade on the
+    account, partial and manual closes included) or ``günlük`` (only the
+    agent's closed tickets in the journal, fees already in their P&L).
+    """
+
+    net: float
+    realized: float
+    fees: float
+    funding: float
+    source: str
+
+
+def account_realized(broker: Broker, journal: Journal, since: datetime | None) -> RealizedSummary:
+    """The account's realized P&L since ``since``: from the venue when it can tell, else the journal."""
+    fetch = getattr(broker, "realized_income", None)
+    events = None
+    if fetch is not None:
+        try:
+            events = fetch(since if since is not None else datetime.now(UTC) - INCOME_LOOKBACK)
+        except BrokerError as exc:
+            print(f"Uyarı: {exc} Ajanın günlüğündeki kapanışlar kullanılıyor.")
+            events = None
+    if events is None:
+        pnl = journal.realized_pnl(broker.name, since)
+        return RealizedSummary(net=pnl, realized=pnl, fees=0.0, funding=0.0, source="günlük")
+    totals = {"realized": 0.0, "fee": 0.0, "funding": 0.0}
+    for event in events:
+        if event.kind in totals:
+            totals[event.kind] += event.amount
+    return RealizedSummary(
+        net=sum(totals.values()), realized=totals["realized"], fees=totals["fee"], funding=totals["funding"],
+        source="borsa",
+    )
+
+
 def sizing_equity(broker: Broker, journal: Journal, goal, real_equity: float) -> tuple[float, str]:
     """(equity used for sizing and limits, snapshot key). A goal turns a remote account into a
-    virtual one: start capital plus net P&L closed since its start, capped by the real balance."""
+    virtual one: start capital plus the account's net realized P&L since its start, capped by
+    the real balance."""
     if goal is None or not goal.enabled or isinstance(broker, PaperBroker):
         return real_equity, broker.name
-    virtual = goal.start_capital + journal.realized_pnl(broker.name, goal.since_moment())
+    virtual = goal.start_capital + account_realized(broker, journal, goal.since_moment()).net
     return min(real_equity, virtual), f"{broker.name}#sanal"
 
 
@@ -1117,9 +1161,9 @@ _GOD_STOP_TR = {
 
 
 def god_equity(cfg: Config, broker: Broker, journal: Journal) -> float:
-    """Allocated equity: start capital + net P&L closed since the start + open positions' P&L."""
+    """Allocated equity: start capital + the account's net realized P&L since the start + open positions' P&L."""
     goal = cfg.goal
-    realized = journal.realized_pnl(broker.name, goal.since_moment())
+    realized = account_realized(broker, journal, goal.since_moment()).net
     unrealized = sum(float(p.unrealized_pnl or 0.0) for p in broker.get_positions())
     return goal.start_capital + realized + unrealized
 

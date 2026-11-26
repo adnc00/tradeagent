@@ -94,6 +94,23 @@ class TicketResult:
     closed_at: datetime | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class IncomeEvent:
+    """One P&L line of the account's income history (manual trades on the venue included).
+
+    ``kind`` is ``realized`` (closing P&L of a fill), ``fee`` (commission) or
+    ``funding``; ``amount`` is signed, in the settlement currency ``asset``.
+    ``symbol`` is the unified symbol (e.g. ``BTC/USDT:USDT``) when known.
+    """
+
+    time: datetime
+    symbol: str | None
+    kind: str
+    amount: float
+    trade_id: str | None
+    asset: str
+
+
 class Broker(ABC):
     """Common interface. ``name`` identifies the venue, ``environment`` describes it in Turkish."""
 
@@ -165,6 +182,15 @@ class Broker(ABC):
 
     def ticket_result(self, ticket: OrderTicket, since: datetime) -> TicketResult | None:
         """The venue's own outcome of a finished ticket, or ``None`` when it cannot be told."""
+        return None
+
+    def realized_income(self, since: datetime) -> list[IncomeEvent] | None:
+        """The account's realized P&L, fees and funding since ``since``, oldest first.
+
+        Covers every trade on the account, also those opened or closed by hand on
+        the venue. ``None`` means the venue cannot tell (unsupported); a failed
+        request raises ``BrokerError``.
+        """
         return None
 
     def cancel_entry(self, ticket: OrderTicket) -> str | None:

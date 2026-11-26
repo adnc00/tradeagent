@@ -2,6 +2,16 @@
 
 Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [SemVer](https://semver.org/lang/tr/).
 
+## [0.12.0] - 2026-11-27
+
+### Eklendi
+- **Borsada gerçekleşen kâr/zarar** (Geçmiş sayfası): Binance hesabının gelir geçmişinden (gerçekleşen K/Z, komisyon, funding) her kapanış; kaynağı (Ajan / Panelden elle / Binance'ta elle) ve kısmi kapanış rozetiyle, altında Kâr/zarar, Komisyon, Funding ve Net toplamları. Borsa okunamazsa ajanın günlüğü gösterilir ve nedeni yazılır.
+- **Adım adım ilerleme** (Hedef kartı): her kapanıştan sonraki sermayeyi basamak basamak çizen küçük grafik, başlangıç ve hedef çizgileri, "N kapanış · K kazanç · Z kayıp" özeti.
+
+### Değişti
+- Sanal hesap (hedef), god mode sermayesi ve hedef ilerlemesi artık yalnız ajanın biletlerini değil, hesaptaki tüm gerçekleşen kâr/zararı sayar: Binance'ta elle yapılan işlemler, kısmi kapanışlar, komisyon ve funding dahil. Borsa bu bilgiyi veremezse eskisi gibi ajanın günlüğü kullanılır.
+- R tabanlı istatistikler "ajan biletleri" olarak etiketlendi; Geçmiş'teki bilet listesi "Ajan biletleri" oldu.
+
 ## [0.11.0] - 2026-11-26
 
 ### Eklendi

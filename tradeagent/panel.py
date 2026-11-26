@@ -18,6 +18,7 @@ import secrets
 import sqlite3
 import threading
 import webbrowser
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
@@ -27,7 +28,7 @@ from typing import Any
 from tradeagent import __version__
 from tradeagent.config import Config
 from tradeagent.ict import NEW_YORK
-from tradeagent.journal import OPEN_STATUSES, compute_stats
+from tradeagent.journal import OPEN_STATUSES, USER_PREFIX, compute_stats
 from tradeagent.risk import rr_after_fees
 
 DEFAULT_PORT = 8765
@@ -37,6 +38,10 @@ MAX_ALERTS = 60
 MAX_RECENT_TICKETS = 40
 MAX_EQUITY_POINTS = 500
 MAX_BODY_BYTES = 16_384
+MAX_CLOSES = 50
+VENUE_SYMBOL = "BTC/USDT:USDT"  # any crypto symbol selects the futures account
+# A venue close this soon after a ticket's recorded end still belongs to that ticket.
+CLOSE_TOLERANCE = timedelta(seconds=60)
 TOKEN_PLACEHOLDER = b"{{PANEL_TOKEN}}"
 VERSION_PLACEHOLDER = b"{{PANEL_VERSION}}"
 TICKET_COLUMNS = (
@@ -94,7 +99,9 @@ def _god_state(cfg: Config) -> dict[str, Any]:
     return god.load(cfg).as_dict()
 
 
-def _goal_state(cfg: Config, path: Path, live: bool) -> dict[str, Any]:
+def _goal_state(cfg: Config, path: Path, live: bool, net: float | None = None) -> dict[str, Any]:
+    """Goal progress. ``net`` is the account's realized result (see ``_realized_state``); without
+    it the journal's closed tickets are summed."""
     goal = cfg.goal
     if not goal.enabled:
         return {"enabled": False}
@@ -120,7 +127,8 @@ def _goal_state(cfg: Config, path: Path, live: bool) -> dict[str, Any]:
                 pnls.append(float(row["pnl"]))
                 if row["result_r"] is not None:
                     rs.append(float(row["result_r"]))
-    equity = goal.start_capital + sum(pnls)
+    pnl = sum(pnls) if net is None else net
+    equity = goal.start_capital + pnl
     expectancy = compute_stats(rs).expectancy if rs else None
     growth = cfg.risk.risk_pct / 100.0 * expectancy if expectancy is not None else None
     if equity >= goal.target:
@@ -135,12 +143,199 @@ def _goal_state(cfg: Config, path: Path, live: bool) -> dict[str, Any]:
         "target": goal.target,
         "since": goal.since or None,
         "equity": equity,
-        "pnl": sum(pnls),
+        "pnl": pnl,
         "progress_pct": (equity - goal.start_capital) / (goal.target - goal.start_capital) * 100.0,
         "trades": len(pnls),
         "expectancy": expectancy,
         "risk_pct": cfg.risk.risk_pct,
         "trades_needed": needed,
+    }
+
+
+def _account_tickets(path: Path, live: bool, broker: str | None) -> list[dict[str, Any]]:
+    """Sent tickets of the panel's account (``broker`` when known), for labelling the venue's closes."""
+    if not path.is_file():
+        return []
+    if broker is not None:
+        scope, args = "broker = ?", (broker,)
+    else:
+        scope, args = ("broker != 'paper'" if live else "broker = 'paper'"), ()
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT id, symbol, status, submitted_at, closed_at, pnl, reason, notes FROM tickets "
+            f"WHERE submitted_at IS NOT NULL AND {scope} ORDER BY submitted_at",
+            args,
+        ).fetchall()
+    except sqlite3.DatabaseError:
+        return []
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
+
+def _note_time(notes: str | None) -> datetime | None:
+    """Time stamp of the last journal note ("YYYY-MM-DD HH:MM:SSZ text")."""
+    lines = [line for line in (notes or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        return datetime.strptime(lines[-1][:20], "%Y-%m-%d %H:%M:%SZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _origin(ticket: dict[str, Any] | None) -> str:
+    if ticket is None:
+        return "borsa"
+    return "panel" if (ticket.get("reason") or "").startswith(USER_PREFIX) else "ajan"
+
+
+def _ticket_at(tickets: list[dict[str, Any]], symbol: str | None, moment: datetime) -> dict[str, Any] | None:
+    """The account's ticket that held ``symbol`` at ``moment`` (latest sent first), if any."""
+    for ticket in reversed(tickets):
+        if ticket["symbol"] != symbol or ticket["status"] in ("new", "canceled"):
+            continue
+        sent = _parse_time(ticket["submitted_at"])
+        if sent is None or moment < sent:
+            continue
+        if ticket["status"] in OPEN_STATUSES:
+            return ticket
+        end = _parse_time(ticket["closed_at"]) or _note_time(ticket.get("notes"))
+        if end is not None and moment <= end + CLOSE_TOLERANCE:
+            return ticket
+    return None
+
+
+def _steps(start: float, target: float | None, closes: list[dict[str, Any]], points: list[dict[str, Any]]) -> dict[str, Any]:
+    wins = [c["pnl"] for c in closes if c["pnl"] > 0]
+    losses = [c["pnl"] for c in closes if c["pnl"] < 0]
+    return {
+        "start": start,
+        "target": target,
+        "points": points,
+        "closes": len(closes),
+        "wins": len(wins),
+        "losses": len(losses),
+        "avg_win": sum(wins) / len(wins) if wins else None,
+        "avg_loss": sum(losses) / len(losses) if losses else None,  # negative
+    }
+
+
+def _venue_closes(
+    events: list, tickets: list[dict[str, Any]], start: float, since: datetime | None
+) -> tuple[list, list, dict[str, float]]:
+    """Closes (oldest first), the equity path and totals from the venue's income events.
+
+    A close is one fill moment of a symbol (same trade id or same second) that has
+    realized P&L; its commission rows belong to it. Commission-only moments are
+    entries (opening fills).
+    """
+    events = sorted(events, key=lambda e: e.time)
+    groups: list[dict[str, Any]] = []
+    by_trade: dict[tuple, dict[str, Any]] = {}
+    by_second: dict[tuple, dict[str, Any]] = {}
+    totals = {"realized": 0.0, "fee": 0.0, "funding": 0.0}
+    for event in events:
+        if event.kind not in totals:
+            continue
+        totals[event.kind] += event.amount
+        if event.kind == "funding":
+            continue
+        trade_key = (event.symbol, event.trade_id) if event.trade_id else None
+        second_key = (event.symbol, int(event.time.timestamp()))
+        group = (by_trade.get(trade_key) if trade_key else None) or by_second.get(second_key)
+        if group is None:
+            group = {"time": event.time, "end": event.time, "symbol": event.symbol, "realized": 0.0, "fee": 0.0,
+                     "closing": False}
+            groups.append(group)
+        group["end"] = max(group["end"], event.time)
+        group[event.kind] += event.amount
+        group["closing"] = group["closing"] or event.kind == "realized"
+        if trade_key:
+            by_trade[trade_key] = group
+        by_second[second_key] = group
+    closes, points = [], [{"time": since.isoformat() if since else None, "equity": start}]
+    running, cursor = start, 0
+    for index, group in enumerate(groups):
+        if not group["closing"]:
+            continue
+        later = next((g for g in groups[index + 1:] if g["symbol"] == group["symbol"]), None)
+        ticket = _ticket_at(tickets, group["symbol"], group["time"])
+        partial = (later is not None and later["closing"]) or (ticket is not None and ticket["status"] in OPEN_STATUSES)
+        closes.append({"time": group["time"].isoformat(), "symbol": group["symbol"],
+                       "pnl": round(group["realized"] + group["fee"], 8), "origin": _origin(ticket), "partial": partial})
+        while cursor < len(events) and events[cursor].time <= group["end"]:
+            if events[cursor].kind in totals:
+                running += events[cursor].amount
+            cursor += 1
+        points.append({"time": group["end"].isoformat(), "equity": round(running, 8)})
+    net = sum(totals.values())
+    if events and abs(start + net - points[-1]["equity"]) > 1e-9:
+        points.append({"time": events[-1].time.isoformat(), "equity": round(start + net, 8)})
+    return closes, points, {"realized": totals["realized"], "fees": totals["fee"], "funding": totals["funding"]}
+
+
+def _journal_closes(tickets: list[dict[str, Any]], since: datetime | None, start: float) -> tuple[list, list, dict[str, float]]:
+    """Closes and the equity path from the journal's closed tickets (fees already in their P&L)."""
+    rows = []
+    for ticket in tickets:
+        closed = _parse_time(ticket["closed_at"])
+        if ticket["status"] != "closed" or ticket["pnl"] is None or closed is None:
+            continue
+        if since is None or closed >= since:
+            rows.append((closed, ticket))
+    rows.sort(key=lambda item: item[0])
+    closes, points, running = [], [{"time": since.isoformat() if since else None, "equity": start}], start
+    for closed, ticket in rows:
+        running += float(ticket["pnl"])
+        closes.append({"time": closed.isoformat(), "symbol": ticket["symbol"], "pnl": float(ticket["pnl"]),
+                       "origin": _origin(ticket), "partial": False})
+        points.append({"time": closed.isoformat(), "equity": round(running, 8)})
+    realized = sum(c["pnl"] for c in closes)
+    return closes, points, {"realized": realized, "fees": 0.0, "funding": 0.0}
+
+
+def _realized_state(cfg: Config, moment: datetime, remote: bool, venue: Callable[[], Any] | None) -> dict[str, Any]:
+    """The account's realized P&L for the goal card and the history page.
+
+    From the venue's income history when ``venue`` gives a broker that supports
+    it (manual and partial closes included), else from the journal's closed tickets.
+    """
+    from tradeagent.cli import INCOME_LOOKBACK
+
+    goal = cfg.goal
+    since = goal.since_moment()
+    start = goal.start_capital if goal.enabled else 0.0
+    events, broker_name, notice = None, None, None
+    query_since = since
+    if remote and venue is not None:
+        try:
+            broker = venue()
+            fetch = getattr(broker, "realized_income", None) if broker is not None else None
+            if fetch is not None:
+                query_since = since if since is not None else moment - INCOME_LOOKBACK
+                events = fetch(query_since)
+                broker_name = broker.name if events is not None else None
+        except Exception as exc:  # the venue is optional here: show the journal instead
+            events, broker_name = None, None
+            notice = f"Borsanın kâr/zarar geçmişi okunamadı ({exc}); ajanın günlüğündeki kapanışlar gösteriliyor."
+    tickets = _account_tickets(cfg.journal_path, remote, broker_name)
+    if events is not None:
+        closes, points, totals = _venue_closes(events, tickets, start, query_since)
+        source, shown_since = "borsa", query_since
+    else:
+        closes, points, totals = _journal_closes(tickets, since, start)
+        source, shown_since = "günlük", since
+    return {
+        "source": source,
+        "since": shown_since.isoformat() if shown_since is not None else None,
+        "net": totals["realized"] + totals["fees"] + totals["funding"],
+        **totals,
+        "closes": list(reversed(closes))[:MAX_CLOSES],
+        "steps": _steps(start, goal.target if goal.enabled else None, closes, points),
+        "notice": notice,
     }
 
 
@@ -224,10 +419,18 @@ def _mark_expiry(ticket: dict[str, Any], cfg: Config, moment: datetime) -> dict[
     return ticket
 
 
-def build_state(cfg: Config, now: datetime | None = None, *, live: bool = False) -> dict[str, Any]:
-    """Everything the page shows, from files on disk only (no exchange calls)."""
+def build_state(
+    cfg: Config, now: datetime | None = None, *, live: bool = False, venue: Callable[[], Any] | None = None
+) -> dict[str, Any]:
+    """Everything the page shows, from files on disk; plus the account's income history when
+    ``venue`` gives the live broker (the only exchange call, cached by the broker)."""
     moment = now if now is not None else datetime.now(UTC)
     remote = cfg.mode == "live" and live
+    try:
+        realized = _realized_state(cfg, moment, remote, venue)
+    except Exception as exc:  # never break the page over the P&L summary
+        realized = {"source": "günlük", "since": None, "net": None, "realized": None, "fees": None, "funding": None,
+                    "closes": [], "steps": None, "notice": f"Kâr/zarar özeti hesaplanamadı: {exc}"}
     journal = _journal_state(cfg.journal_path, live=remote, virtual=cfg.goal.enabled)
     for key in ("recent_tickets", "new_tickets"):
         journal[key] = [_mark_expiry(t, cfg, moment) for t in journal[key]]
@@ -281,7 +484,8 @@ def build_state(cfg: Config, now: datetime | None = None, *, live: bool = False)
             "total_r": stats.total_r,
         },
         "risk": risk,
-        "goal": _goal_state(cfg, cfg.journal_path, remote),
+        "goal": _goal_state(cfg, cfg.journal_path, remote, realized["net"]),
+        "realized": realized,
         "god": {**_god_state(cfg), "settings": {"brake_pct": cfg.god.brake_pct,
                 "tolerance_pct": cfg.god.post_target_tolerance_pct, "trail_pct": cfg.god.trail_pct,
                 "stretch_target": cfg.god.stretch_target}},
@@ -293,6 +497,15 @@ def build_state(cfg: Config, now: datetime | None = None, *, live: bool = False)
         "equity": journal["equity"],
         "alerts": _read_alerts(cfg.data_dir / ALERTS_FILE),
     }
+
+
+def _venue_broker(cfg: Config, live: bool) -> Any:
+    """The live crypto account (cached with the panel actions' brokers), or ``None`` in paper."""
+    from tradeagent import actions, cli
+
+    if not cli.live_enabled(cfg, live):
+        return None
+    return actions._broker(cfg, VENUE_SYMBOL, live)
 
 
 def _page() -> bytes:
@@ -365,7 +578,7 @@ def make_server(cfg: Config, port: int = DEFAULT_PORT, *, live: bool = False) ->
                 page = page.replace(VERSION_PLACEHOLDER, __version__.encode("ascii"))
                 self._send(200, page, "text/html; charset=utf-8")
             elif path == "/api/state":
-                self._json(200, build_state(cfg, live=live))
+                self._json(200, build_state(cfg, live=live, venue=lambda: _venue_broker(cfg, live)))
             else:
                 self._send(404, b"not found", "text/plain; charset=utf-8")
 
