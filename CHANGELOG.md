@@ -20,6 +20,10 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [
 
 - Panelden hedef değiştirilirken açık bir `tp1` emri yerinde kalır; yeni hedef yalnızca kalan miktarı kapsar.
 - Kısmi kâr + girişte stop ile biten işlemler geçmişte "kademeli kâr" olarak görünür.
+- Grafikte kurulumun gerekçesi çizilir: süpürülen likidite (sarı kesikli, süpürmenin ucunda halka), yön değişimi (MSS, mor kesikli), FVG kutusu, giriş, stop, hedef, varsa kısmi kâr ve likidasyon; sağda kırmızı risk ve yeşil kazanç alanı. Grafiğin altında her işaretin tek satırlık açıklaması ve "Çizimleri göster" kutusu. Pozisyonlar sayfasındaki grafik de bu çizimleri kullanır.
+- `/api/candles` isteğe bağlı `ticket_id` alır ve biletin seviyelerini (`levels`) döndürür.
+
+- God mode anahtarı yeniden tasarlandı: saydam bir kutuda solda insan (normal), sağda şeytan (god) simgesi; açıkken parlak kırmızı. Yanında "Normal" / "GOD" yazısı.
 
 ## [0.11.0] - 2026-11-26
 

@@ -27,6 +27,21 @@
   --pill-negative-bg: #2c1a20; --pill-negative-ink: #e5566f;
   --pill-warning-bg: #2b2414; --pill-warning-ink: #e5a93b;
   --pill-neutral-bg: #23262b; --pill-neutral-ink: #ffffff;
+  --ember: #ff5a3c;
+  --ember-glow: rgba(255, 90, 60, .45);
+  --glass-bg: rgba(255, 255, 255, .06);
+  --glass-edge: rgba(255, 255, 255, .16);
+  --mark-sweep: #f0b429;
+  --mark-mss: #a78bfa;
+  --mark-fvg: #2dd4bf;
+  --mark-fvg-fill: rgba(45, 212, 191, .13);
+  --mark-entry: #5b9cff;
+  --mark-stop: #f2555a;
+  --mark-target: #3fcf72;
+  --mark-tp1: #a3ecb9;
+  --mark-liq: #ff8a3d;
+  --band-risk: rgba(242, 85, 90, .15);
+  --band-reward: rgba(63, 207, 114, .13);
   --radius-card: 20px;
   --radius-control: 999px;
   --sidebar-width: 220px;
@@ -155,8 +170,21 @@ footer { color: var(--faint); font-size: var(--fs-small); display: flex; justify
 
 /* chart in dialogs */
 .chart-box { background: var(--ground); border-radius: 14px; padding: 8px 6px 4px; }
-.chart-box svg { width: 100%; height: 240px; display: block; }
+.chart-box svg { width: 100%; height: 280px; display: block; }
 .chart-box svg text { fill: var(--faint); font: 400 11px var(--font); font-variant-numeric: tabular-nums; }
+.chart-box svg text.mark-label { font-weight: 600; paint-order: stroke; stroke: var(--ground); stroke-width: 3px; stroke-linejoin: round; }
+.chart-box svg.no-marks .mark { display: none; }
+.chart-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 6px 2px; }
+.chart-toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; cursor: pointer; }
+.chart-toggle input { width: 15px; height: 15px; margin: 0; accent-color: var(--mark-entry); }
+.chart-legend { list-style: none; margin: 0; padding: 4px 6px 6px; display: grid; gap: 3px; }
+.chart-legend li { display: grid; grid-template-columns: 14px 1fr; gap: 8px; align-items: baseline; color: var(--muted); font-size: 12px; line-height: 1.4; }
+.chart-legend li b { color: var(--text); font-weight: 600; }
+.chart-legend i { display: block; width: 14px; height: 0; border-top: 2px solid currentColor; transform: translateY(-3px); }
+.chart-legend i.dash { border-top-style: dashed; }
+.chart-legend i.box { height: 9px; border: 1px solid currentColor; border-radius: 2px; transform: none; background: color-mix(in srgb, currentColor 22%, transparent); }
+.chart-legend i.dot { width: 8px; height: 8px; border: 2px solid currentColor; border-radius: 50%; margin-left: 2px; transform: none; }
+.chart-box svg.no-marks ~ .chart-legend { opacity: .45; }
 .chart-tf { display: flex; gap: 6px; justify-content: flex-end; padding: 0 6px 4px; }
 .chart-tf button { height: 24px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--control); background: transparent; color: var(--muted); font: 500 12px var(--font); cursor: pointer; }
 .chart-tf button[aria-pressed="true"] { background: var(--text); color: #000; border-color: var(--text); }
@@ -166,12 +194,25 @@ footer { color: var(--faint); font-size: var(--fs-small); display: flex; justify
 .dlg-cols:has(#dlg-chart[hidden]) #dlg-left { display: none; }
 
 /* god mode switch */
-.god-switch { display: inline-flex; align-items: center; gap: 10px; height: 32px; padding: 0 12px 0 6px; border-radius: 999px; border: 1px solid var(--control); background: transparent; color: var(--muted); font: 600 12px var(--font); letter-spacing: .04em; cursor: pointer; }
-.god-switch .knob-track { width: 38px; height: 22px; border-radius: 999px; background: var(--raised); position: relative; transition: background-color .2s ease; }
-.god-switch .knob { position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); transition: transform .2s ease, background-color .2s ease; }
-.god-switch[aria-checked="true"] { color: var(--warning); border-color: var(--warning); }
-.god-switch[aria-checked="true"] .knob-track { background: var(--pill-warning-bg); }
-.god-switch[aria-checked="true"] .knob { transform: translateX(16px); background: var(--warning); }
+/* a glass box: human (normal) on the left, devil (god) on the right, a lit thumb slides between them */
+.god-switch { display: inline-flex; align-items: center; gap: 9px; height: 34px; padding: 0; border: 0; background: none; color: var(--muted); font: 700 12px var(--font); letter-spacing: .06em; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.god-switch:focus-visible { outline: none; }
+.god-switch:focus-visible .god-track { outline: 2px solid var(--text); outline-offset: 3px; }
+.god-track { position: relative; display: grid; grid-template-columns: 1fr 1fr; align-items: center; width: 68px; height: 32px; padding: 3px; border-radius: 999px; background: var(--glass-bg); border: 1px solid var(--glass-edge); box-shadow: inset 0 1px 0 rgba(255,255,255,.08), inset 0 -6px 12px rgba(0,0,0,.25); -webkit-backdrop-filter: blur(10px) saturate(140%); backdrop-filter: blur(10px) saturate(140%); transition: border-color .25s ease, box-shadow .3s ease; }
+.god-thumb { position: absolute; top: 3px; left: 3px; width: 30px; height: 24px; border-radius: 999px; background: linear-gradient(180deg, rgba(255,255,255,.26), rgba(255,255,255,.12)); border: 1px solid rgba(255,255,255,.22); box-shadow: 0 1px 3px rgba(0,0,0,.35); transition: transform .28s cubic-bezier(.3,.7,.2,1), background .28s ease, box-shadow .3s ease, border-color .28s ease; }
+.god-icon { position: relative; justify-self: center; width: 18px; height: 18px; fill: currentColor; transition: color .25s ease, opacity .25s ease; }
+.god-icon .eye { fill: #1a0d0b; }
+.god-icon .tail { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
+.god-icon.human { color: var(--text); }
+.god-icon.devil { color: var(--faint); opacity: .7; }
+.god-switch .god-label { min-width: 46px; text-align: left; color: inherit; font-size: 12px; transition: color .25s ease; }
+.god-switch:hover .god-track { border-color: rgba(255,255,255,.28); }
+.god-switch[aria-checked="true"] { color: var(--ember); }
+.god-switch[aria-checked="true"] .god-track { border-color: var(--ember-glow); box-shadow: inset 0 1px 0 rgba(255,255,255,.06), inset 0 -6px 12px rgba(0,0,0,.25), 0 0 16px rgba(255,90,60,.28); }
+.god-switch[aria-checked="true"] .god-thumb { transform: translateX(32px); background: radial-gradient(circle at 50% 35%, #ff8a5c, var(--ember) 55%, #b3261e); border-color: rgba(255,160,120,.6); box-shadow: 0 0 10px var(--ember-glow), 0 0 22px rgba(255,90,60,.3); }
+.god-switch[aria-checked="true"] .god-icon.human { color: var(--faint); opacity: .7; }
+.god-switch[aria-checked="true"] .god-icon.devil { color: #fff4ef; opacity: 1; }
+@media (prefers-reduced-motion: reduce) { .god-thumb, .god-track, .god-icon, .god-label { transition: none; } }
 .god-card.on { box-shadow: inset 0 0 0 1px var(--warning); }
 .god-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px 24px; }
 .god-grid div label { display: block; color: var(--muted); font-size: 13px; }
@@ -272,6 +313,7 @@ dialog::backdrop { background: rgba(0,0,0,.62); }
   .feed pre { margin-left: 0; }
 }
 @media (max-width: 760px) { .fields { grid-template-columns: 1fr; } .account { flex-wrap: wrap; justify-content: space-between; white-space: normal; } .account .btn { margin: 0; } .actions { justify-content: flex-start; } .facts { grid-template-columns: 1fr; gap: 2px; } .facts dd { margin-bottom: 8px; } }
+@media (max-width: 760px) { .chart-box svg { height: 240px; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
@@ -302,7 +344,7 @@ dialog::backdrop { background: rgba(0,0,0,.62); }
       <span class="dot" id="dot"></span>
       <p id="status-line">Panel verisi yükleniyor…</p>
     </div>
-    <div class="account"><button class="god-switch" id="god-switch" type="button" role="switch" aria-checked="false" aria-label="God mode"><span class="knob-track"><span class="knob"></span></span>GOD MODE</button><span id="account">-</span><button class="btn small" id="new-btn" type="button">Yeni işlem</button><button class="btn danger small" id="kill-btn" type="button">Acil durdur</button></div>
+    <div class="account"><button class="god-switch" id="god-switch" type="button" role="switch" aria-checked="false" aria-label="God mode" title="Normal mod: her işlem sizin onayınızla açılır. God mode için tıklayın."><span class="god-track" aria-hidden="true"><span class="god-thumb"></span><svg class="god-icon human" viewBox="0 0 24 24" focusable="false"><circle cx="12" cy="7.5" r="4"/><path d="M3.5 21.5c.6-4.6 4.1-7.5 8.5-7.5s7.9 2.9 8.5 7.5z"/></svg><svg class="god-icon devil" viewBox="0 0 24 24" focusable="false"><path d="M6.6 9.9C4.8 8.2 4.3 5.5 5.1 2.8c.9 2.3 2.5 4 4.6 5z"/><path d="M17.4 9.9c1.8-1.7 2.3-4.4 1.5-7.1-.9 2.3-2.5 4-4.6 5z"/><circle cx="12" cy="13.2" r="6.3"/><path class="eye" d="M8.5 11.9l2.8 1.3-.5 1-2.3-.7z"/><path class="eye" d="M15.5 11.9l-2.8 1.3.5 1 2.3-.7z"/><path class="tail" d="M17.2 18.4c1.9.7 3.4 0 3.7-2.1"/><path d="M20 14.9l2 1.1-1.9.9z"/></svg></span><span class="god-label" id="god-label">Normal</span></button><span id="account">-</span><button class="btn small" id="new-btn" type="button">Yeni işlem</button><button class="btn danger small" id="kill-btn" type="button">Acil durdur</button></div>
   </header>
 
   <main>
@@ -430,6 +472,10 @@ dialog::backdrop { background: rgba(0,0,0,.62); }
             <div class="chart-box" id="dlg-chart" hidden>
               <div class="chart-tf" id="dlg-tf"></div>
               <svg id="dlg-svg" role="img" aria-label="Mum grafiği"></svg>
+              <div class="chart-foot">
+                <label class="chart-toggle"><input type="checkbox" id="dlg-draw" checked> Çizimleri göster</label>
+              </div>
+              <ul class="chart-legend" id="dlg-legend" hidden></ul>
             </div>
           </div>
           <dl class="facts" id="dlg-facts"></dl>
@@ -679,13 +725,8 @@ function positionFacts(p) {
     ["Stop", p.stop == null ? "YOK" : price(p.stop)], ["Hedef", price(p.take_profit)], ["Hesap", `${p.broker} (${p.environment})`],
   ];
 }
-function positionLines(p) {
-  return [
-    { price: p.entry, label: "Giriş", color: "#ffffff", dash: "4 3" },
-    { price: p.stop, label: "Stop", color: "#e5484d" },
-    { price: p.take_profit, label: "Hedef", color: "#c6f24e" },
-    { price: p.liquidation, label: "Likid.", color: "#e5a93b", dash: "2 4" },
-  ];
+function positionLevels(p) {
+  return { entry: p.entry, stop: p.stop, target: p.take_profit, liquidation: p.liquidation, side: p.side, position: true };
 }
 function closeFlow(symbol, fraction) {
   const p = venueRows.find(x => x.symbol === symbol);
@@ -701,7 +742,7 @@ function closeFlow(symbol, fraction) {
       return r.ok ? { message: `Kapatma emri gönderildi (${price(r.data.qty)}).`, tone: "good", done: true } : { message: r.data.error, tone: "bad", done: false };
     },
   });
-  showChart(symbol, positionLines(p), "15m");
+  showChart(symbol, positionLevels(p), "15m", p.ticket);
 }
 function protectFlow(symbol) {
   const p = venueRows.find(x => x.symbol === symbol);
@@ -723,7 +764,7 @@ function protectFlow(symbol) {
     },
   });
   $("dlg-ok").disabled = false;
-  showChart(symbol, positionLines(p), "15m");
+  showChart(symbol, positionLevels(p), "15m", p.ticket);
 }
 
 function renderPositions(s) {
@@ -774,63 +815,197 @@ function renderTickets(s) {
 }
 
 
-/* candle chart with level lines */
-function drawCandles(svg, candles, lines) {
+/* candle chart with the setup's reasoning: swept liquidity, MSS, FVG, the orders and the risk/reward bands */
+const MARK_VARS = {
+  sweep: "--mark-sweep", mss: "--mark-mss", fvg: "--mark-fvg", fvgFill: "--mark-fvg-fill", entry: "--mark-entry",
+  stop: "--mark-stop", target: "--mark-target", tp1: "--mark-tp1", liq: "--mark-liq", risk: "--band-risk",
+  reward: "--band-reward", faint: "--faint", control: "--control",
+};
+function markColors() {
+  const css = getComputedStyle(document.documentElement), out = {};
+  for (const [k, v] of Object.entries(MARK_VARS)) out[k] = css.getPropertyValue(v).trim();
+  return out;
+}
+const isNum = v => typeof v === "number" && isFinite(v);
+// Spread labels vertically so none sits closer than `gap` to the next, keeping them inside [top, bottom].
+function nudge(items, gap, top, bottom) {
+  items.sort((a, b) => a.y - b.y);
+  for (let i = 0; i < items.length; i++) items[i].y = Math.max(items[i].y, top, i ? items[i - 1].y + gap : top);
+  for (let i = items.length - 1; i >= 0; i--) items[i].y = Math.min(items[i].y, i < items.length - 1 ? items[i + 1].y - gap : bottom);
+  for (const it of items) it.y = Math.max(it.y, top);
+  return items;
+}
+let chartMarks = true;
+function drawCandles(svg, candles, levels) {
   const ns = "http://www.w3.org/2000/svg";
-  const W = svg.clientWidth || 480, H = 240, L = 8, R = 64, T = 10, B = 20;
+  const W = svg.clientWidth || 480, H = svg.clientHeight || 260, L = 8, R = 62, T = 12, B = 20;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.textContent = "";
-  const add = (tag, attrs, text) => { const n = document.createElementNS(ns, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (text != null) n.textContent = text; svg.append(n); return n; };
+  svg.classList.toggle("no-marks", !chartMarks);
+  const add = (tag, attrs, text, parent) => {
+    const n = document.createElementNS(ns, tag);
+    for (const k in attrs) n.setAttribute(k, attrs[k]);
+    if (text != null) n.textContent = text;
+    (parent || svg).append(n);
+    return n;
+  };
   if (!candles.length) { add("text", { x: 12, y: 24 }, "Mum verisi yok."); return; }
+  const lv = levels || {}, col = markColors(), long = lv.side !== "short";
   const bars = candles.flatMap(c => [c[2], c[3]]);
-  const span = Math.max(...bars) - Math.min(...bars) || Math.max(...bars) * 0.01;
-  const near = v => v >= Math.min(...bars) - span * 1.5 && v <= Math.max(...bars) + span * 1.5;
-  const levels = lines.filter(l => l.price != null && near(l.price)).map(l => l.price);
-  const prices = bars.concat(levels);
+  const bLo = Math.min(...bars), bHi = Math.max(...bars);
+  const span = bHi - bLo || bHi * 0.01;
+  // a level far away from the candles (e.g. the liquidation of a low-leverage trade) gets an edge note, not a line
+  const near = v => isNum(v) && v >= bLo - span * 1.5 && v <= bHi + span * 1.5;
+  const keys = ["entry", "stop", "target", "tp1", "liquidation", "sweep_level", "sweep_extreme", "mss_level", "fvg_top", "fvg_bottom"];
+  const prices = bars.concat(keys.map(k => lv[k]).filter(near));
   let lo = Math.min(...prices), hi = Math.max(...prices);
   const pad = (hi - lo) * 0.06 || hi * 0.01; lo -= pad; hi += pad;
   const y = v => T + (hi - v) / (hi - lo) * (H - T - B);
-  const step = (W - L - R) / candles.length, body = Math.max(1, step * 0.6);
+  // candles fill the left part; the right part is "the future" where the risk and reward bands sit
+  const plotR = W - R, futureW = Math.round((plotR - L) * 0.26), cx1 = plotR - futureW;
+  const step = (cx1 - L) / candles.length, body = Math.max(1, step * 0.6);
+  const t0 = candles[0][0], tfMs = candles.length > 1 ? candles[1][0] - candles[0][0] : 60000;
+  const tEnd = candles[candles.length - 1][0] + tfMs;
+  const xAt = t => L + ((t - t0) / tfMs + 0.5) * step;
+  const under = add("g", { class: "mark" }), candleG = add("g", {}), over = add("g", { class: "mark" });
+
+  const hasMss = isNum(lv.mss_at) && near(lv.mss_level);
+  const mssIn = hasMss && lv.mss_at >= t0 && lv.mss_at <= tEnd;
+  const zoneX = mssIn ? xAt(lv.mss_at) : L;
+  const hasFvg = near(lv.fvg_top) && near(lv.fvg_bottom);
+  if (hasFvg) {
+    const top = y(Math.max(lv.fvg_top, lv.fvg_bottom)), h = Math.max(2, Math.abs(y(lv.fvg_top) - y(lv.fvg_bottom)));
+    add("rect", { x: zoneX, y: top, width: plotR - zoneX, height: h, fill: col.fvgFill, stroke: col.fvg, "stroke-opacity": .55, "stroke-width": 1, rx: 2 }, null, under);
+  }
+  const band = (a, b, fill) => {
+    if (!near(a) || !near(b)) return;
+    add("rect", { x: cx1, y: Math.min(y(a), y(b)), width: futureW, height: Math.max(1, Math.abs(y(a) - y(b))), fill }, null, under);
+  };
+  band(lv.entry, lv.stop, col.risk);
+  band(lv.entry, lv.target, col.reward);
+
   candles.forEach((c, i) => {
     const [, o, h, l, cl] = c, x = L + i * step + step / 2, up = cl >= o;
     const color = up ? "#d8d8d8" : "#5a5e64";
-    add("line", { x1: x, x2: x, y1: y(h), y2: y(l), stroke: color, "stroke-width": 1 });
-    add("rect", { x: x - body / 2, y: Math.min(y(o), y(cl)), width: body, height: Math.max(1, Math.abs(y(o) - y(cl))), fill: color });
+    add("line", { x1: x, x2: x, y1: y(h), y2: y(l), stroke: color, "stroke-width": 1 }, null, candleG);
+    add("rect", { x: x - body / 2, y: Math.min(y(o), y(cl)), width: body, height: Math.max(1, Math.abs(y(o) - y(cl))), fill: color }, null, candleG);
   });
-  for (const ln of lines) {
-    if (ln.price == null) continue;
-    if (!near(ln.price)) {
-      const below = ln.price < lo;
-      add("text", { x: W - R + 8, y: below ? H - B - 4 : T + 10, fill: ln.color }, `${ln.label} ${price(ln.price)} ${below ? "↓" : "↑"}`);
-      continue;
-    }
-    add("line", { x1: L, x2: W - R + 4, y1: y(ln.price), y2: y(ln.price), stroke: ln.color, "stroke-width": 1.2, "stroke-dasharray": ln.dash || "" });
-    add("text", { x: W - R + 8, y: y(ln.price) + 4, fill: ln.color }, `${ln.label} ${price(ln.price)}`);
+  add("line", { x1: cx1, x2: cx1, y1: T, y2: H - B, stroke: col.control, "stroke-width": 1, "stroke-dasharray": "2 3" }, null, over);
+
+  const hline = (v, x1, color, dash, width) => add("line", {
+    x1, x2: plotR, y1: y(v), y2: y(v), stroke: color, "stroke-width": width || 1.3, "stroke-dasharray": dash || "",
+  }, null, over);
+  const left = [], right = [];
+  // a reasoning label starts at its mark; if it would run into the future zone it ends at the mark instead
+  const leftLabel = (x, yy, color, text) => {
+    const wide = text.length * 6.3;
+    left.push(x + 4 + wide > cx1 - 4 ? { x: Math.max(L + wide, x - 4), y: yy, color, text, anchor: "end" } : { x: x + 4, y: yy, color, text, anchor: "start" });
+  };
+  if (near(lv.sweep_level)) {
+    hline(lv.sweep_level, L, col.sweep, "5 4");
+    leftLabel(L, y(lv.sweep_level) + (long ? 13 : -5), col.sweep, "Likidite: süpürülen " + (long ? "önceki dip" : "önceki tepe"));
   }
+  if (near(lv.sweep_extreme)) {
+    const limit = mssIn ? lv.mss_at : tEnd;
+    let best = -1, diff = Infinity;
+    candles.forEach((c, i) => {
+      if (c[0] > limit) return;
+      const d = Math.abs((long ? c[3] : c[2]) - lv.sweep_extreme);
+      if (d < diff) { diff = d; best = i; }
+    });
+    if (best >= 0 && diff <= span * 0.02) {
+      const ring = add("circle", { cx: L + (best + 0.5) * step, cy: y(lv.sweep_extreme), r: 4.5, fill: "none", stroke: col.sweep, "stroke-width": 1.6 }, null, over);
+      add("title", {}, `Süpürmenin ucu: ${price(lv.sweep_extreme)}`, ring);
+    }
+  }
+  if (hasMss) {
+    hline(lv.mss_level, zoneX, col.mss, "6 3");
+    if (mssIn) add("circle", { cx: zoneX, cy: y(lv.mss_level), r: 3, fill: col.mss }, null, over);
+    leftLabel(zoneX, y(lv.mss_level) + (long ? -5 : 13), col.mss, "Yön değişimi (MSS)");
+  }
+  if (hasFvg) {
+    const top = Math.min(y(lv.fvg_top), y(lv.fvg_bottom)), h = Math.abs(y(lv.fvg_top) - y(lv.fvg_bottom));
+    leftLabel(zoneX, h >= 15 ? top + 12 : top + h + 12, col.fvg, "FVG (fiyat boşluğu)");
+  }
+  const orders = [
+    ["liquidation", "Likidasyon", col.liq, "2 4", 1.3],
+    ["stop", "Stop", col.stop, "", 1.4],
+    ["entry", "Giriş", col.entry, "", 1.6],
+    ["tp1", "Kısmi kâr", col.tp1, "4 3", 1.3],
+    ["target", "Hedef", col.target, "", 1.4],
+  ];
+  for (const [key, label, color, dash, width] of orders) {
+    const v = lv[key];
+    if (!isNum(v)) continue;
+    if (!near(v)) { right.push({ y: v < lo ? H - B - 4 : T + 9, color, text: `${label} ${v < lo ? "↓" : "↑"}`, price: v }); continue; }
+    hline(v, L, color, dash, width);
+    right.push({ y: y(v) + 4, color, text: label, price: v });
+  }
+  const label = (x, yy, color, text, anchor) => add("text", {
+    x, y: yy, "text-anchor": anchor || "start", class: "mark-label", style: `fill:${color}`,
+  }, text, over);
+  nudge(left, 13, T + 9, H - B - 4).forEach(it => label(it.x, it.y, it.color, it.text, it.anchor));
+  nudge(right, 13, T + 9, H - B - 4).forEach(it => {
+    label(plotR - 4, it.y, it.color, it.text, "end");
+    label(plotR + 5, it.y, it.color, price(it.price));
+  });
   const first = new Date(candles[0][0]), last = new Date(candles[candles.length - 1][0]);
   const fmt = d => new Intl.DateTimeFormat("tr-TR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", timeZone: TZ }).format(d);
   add("text", { x: L, y: H - 4 }, fmt(first));
-  add("text", { x: W - R, y: H - 4, "text-anchor": "end" }, fmt(last));
+  add("text", { x: cx1, y: H - 4, "text-anchor": "end" }, fmt(last));
 }
-async function showChart(symbol, lines, timeframe) {
+// One plain line per mark drawn on the chart.
+function renderLegend(lv) {
+  const ul = $("dlg-legend");
+  ul.textContent = "";
+  const long = lv.side !== "short";
+  const items = [];
+  if (isNum(lv.sweep_level)) items.push(["dash", "--mark-sweep", "Likidite", `fiyat ${lv.sweep_name || (long ? "önceki dip" : "önceki tepe")} seviyesini kısa süre ${long ? "aşağı" : "yukarı"} kırıp geri döndü; orada bekleyen stop emirleri toplandı.`]);
+  if (isNum(lv.sweep_extreme)) items.push(["dot", "--mark-sweep", "Halka", `süpürmenin ucu: fiyatın gidip döndüğü en ${long ? "düşük" : "yüksek"} nokta.`]);
+  if (isNum(lv.mss_level)) items.push(["dash", "--mark-mss", "Yön değişimi (MSS)", `fiyat bu seviyeyi ${long ? "yukarı" : "aşağı"} geçince kısa vadeli yön ${long ? "yukarı" : "aşağı"} döndü.`]);
+  if (isNum(lv.fvg_top) && isNum(lv.fvg_bottom)) items.push(["box", "--mark-fvg", "FVG (fiyat boşluğu)", "hızlı hareketin geride bıraktığı boşluk; fiyat çoğu zaman buraya geri gelir, giriş emri bu bölgeye konur."]);
+  if (isNum(lv.entry)) items.push(["", "--mark-entry", "Giriş", lv.position ? "pozisyonun açıldığı ortalama fiyat." : "emrin beklediği fiyat (limit emir)."]);
+  if (isNum(lv.stop)) items.push(["", "--mark-stop", "Stop", "fiyat buraya gelirse zarar kesilir; kırmızı alan göze alınan riski gösterir."]);
+  if (isNum(lv.tp1)) items.push(["dash", "--mark-tp1", "Kısmi kâr", "pozisyonun bir kısmı burada kapanır, kalanın stopu girişe çekilir."]);
+  if (isNum(lv.target)) items.push(["", "--mark-target", "Hedef", "kârın alınacağı fiyat; yeşil alan beklenen kazancı gösterir."]);
+  if (isNum(lv.liquidation)) items.push(["dash", "--mark-liq", "Likidasyon", "kaldıraç yüzünden borsanın pozisyonu zorla kapatacağı fiyat; stop bundan önce gelmeli."]);
+  for (const [shape, color, head, text] of items) {
+    ul.append(el("li", {}, el("i", { class: shape, style: `color:var(${color})` }), el("span", {}, el("b", { text: head + ": " }), text)));
+  }
+  ul.hidden = !items.length;
+}
+$("dlg-draw").addEventListener("change", (e) => {
+  chartMarks = e.target.checked;
+  $("dlg-svg").classList.toggle("no-marks", !chartMarks);
+});
+// `known` holds the levels the page already has (entry, stop, target, liquidation, side); with a ticket id
+// the server adds the setup's reasoning. The page's own values win (they are the venue-rounded ones).
+async function showChart(symbol, known, timeframe, ticketId) {
   const box = $("dlg-chart"), tfBox = $("dlg-tf");
   box.hidden = false;
   const tf = timeframe || "15m";
   tfBox.textContent = "";
   for (const f of ["5m", "15m", "1h", "4h"]) {
     const b = el("button", { type: "button", "aria-pressed": String(f === tf), text: f });
-    b.addEventListener("click", () => showChart(symbol, lines, f));
+    b.addEventListener("click", () => showChart(symbol, known, f, ticketId));
     tfBox.append(b);
   }
-  const r = await act("/api/candles", { symbol, timeframe: tf });
+  $("dlg-draw").checked = chartMarks;
+  const r = await act("/api/candles", { symbol, timeframe: tf, ticket_id: ticketId || undefined });
   if (!$("dlg").open) return;
-  drawCandles($("dlg-svg"), r.ok ? r.data.candles : [], lines);
+  const levels = Object.assign({}, (r.ok && r.data.levels) || {});
+  for (const [k, v] of Object.entries(known || {})) if (v != null) levels[k] = v;
+  drawCandles($("dlg-svg"), r.ok ? r.data.candles : [], levels);
+  renderLegend(r.ok && r.data.candles.length ? levels : {});
 }
 
 function renderGod(s) {
   const g = s.god || {}, st = g.settings || {};
   const sw = $("god-switch");
   sw.setAttribute("aria-checked", String(!!g.on));
+  sw.title = g.on ? "God mode açık: ajan onay beklemeden işlem açıyor. Kapatmak için tıklayın."
+    : "Normal mod: her işlem sizin onayınızla açılır. God mode için tıklayın.";
+  $("god-label").textContent = g.on ? "GOD" : "Normal";
   $("god-card").classList.toggle("on", !!g.on);
   $("god-note").textContent = g.on ? `AÇIK · ${g.account || "-"}${g.real_money ? " · GERÇEK PARA" : ""}` : "kapalı";
   const equity = s.goal && s.goal.enabled ? s.goal.equity : null;
@@ -1186,12 +1361,8 @@ function showPreview(data) {
       return { message: (r.data.error || "Gönderilemedi") + (extra ? " " + extra : ""), tone: "bad", done: r.status === 409 };
     },
   });
-  showChart(t.symbol, [
-    { price: t.entry, label: "Giriş", color: "#ffffff", dash: "4 3" },
-    { price: t.stop, label: "Stop", color: "#e5484d" },
-    { price: t.targets[0], label: "Hedef", color: "#c6f24e" },
-    { price: m.liquidation, label: "Likid.", color: "#e5a93b", dash: "2 4" },
-  ], t.timeframe && ["5m", "15m", "1h", "4h"].includes(t.timeframe) ? t.timeframe : "15m");
+  showChart(t.symbol, { entry: t.entry, stop: t.stop, target: t.targets[0], liquidation: m.liquidation, side: t.side },
+    t.timeframe && ["5m", "15m", "1h", "4h"].includes(t.timeframe) ? t.timeframe : "15m", id);
 }
 async function approveFlow(id) {
   openDialog({ title: "Bilet hazırlanıyor…", lead: "Borsadan bakiye ve güncel fiyat alınıyor, risk kontrolleri çalışıyor (birkaç saniye).", facts: [] });
