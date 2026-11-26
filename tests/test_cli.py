@@ -287,6 +287,7 @@ def test_parser_offers_no_confirmation_bypass():
         "-h", "--help", "--live", "--symbols", "--tf", "--htf", "--limit",
         "--equity", "--risk", "--entry", "--stop", "--leverage", "--side",
         "--interval", "--once", "--no-desktop", "--demo-auto", "--universe", "--top", "--port", "--no-browser",
+        "--no-telegram-bot",  # only stops listening for the Telegram buttons; approves nothing
     }
     # The only unattended path is watch --demo-auto, and it is demo-only (tests/test_watch.py).
     assert {name for name, p in subparsers.choices.items() if "--demo-auto" in _options(p)} == {"watch"}
@@ -323,9 +324,11 @@ def test_environment_is_only_read_for_api_keys():
             readers[path.relative_to(PACKAGE).as_posix()] = text
     assert set(readers) == {"config.py", "brokers/ccxt_broker.py", "brokers/alpaca_broker.py", "notify.py"}
     assert "getenv(" not in "".join(readers.values())
-    # notify.py reads only the Telegram credentials (and passes the environment on to the toast process).
+    # notify.py reads only the Telegram credentials and the switch that turns the Telegram buttons OFF
+    # (it can only remove an approval path, never add one); it passes the environment on to the toast process.
     notify_text = readers["notify.py"]
-    assert set(re.findall(r'source\.get\("([A-Z0-9_]+)"', notify_text)) == {"TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"}
+    assert set(re.findall(r'source\.get\("([A-Z0-9_]+)"', notify_text)) == {
+        "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_APPROVALS"}
     assert not re.search(r"os\.environ\[|os\.environ\.get", notify_text)
 
 

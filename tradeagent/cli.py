@@ -24,6 +24,7 @@ import argparse
 import json
 import math
 import sys
+import threading
 import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -984,6 +985,9 @@ def cmd_risk_calc(args: argparse.Namespace, cfg: Config) -> int:
 
 WAKE_DELAY_SECONDS = 20
 _sleep = time.sleep
+# One sender at a time inside this process: the watch cycle's unattended sends and the Telegram
+# approval thread (``telegram_bot``). Across processes the journal's atomic claim does the same job.
+SEND_LOCK = threading.Lock()
 
 
 def next_wake(now: datetime, interval_minutes: int) -> datetime:
@@ -1196,6 +1200,34 @@ def _send(channels: list, alert: notify.Alert) -> None:
         print(f"Uyarı: bildirim gönderilemedi - {error}")
 
 
+def approval_headline(broker: Broker, *, live: bool) -> str:
+    """Title of an alert that waits for approval; a real-money account says so in the title."""
+    return "yeni kurulum - GERÇEK PARA" if live and not getattr(broker, "is_demo", False) else "yeni kurulum"
+
+
+def telegram_approver() -> tuple[str, int] | None:
+    """(bot token, user id) when the Telegram buttons are configured and switched on, else ``None``."""
+    from tradeagent import telegram_bot
+
+    token, chat_id = notify.telegram_settings()
+    if not (token and chat_id) or not notify.telegram_approvals_enabled():
+        return None
+    user = telegram_bot.private_user_id(chat_id)
+    return (token, user) if user is not None else None
+
+
+def start_telegram_approvals(cfg: Config, live_flag: bool):
+    """Start the Telegram approval thread when it is configured; returns it (``None`` otherwise)."""
+    from tradeagent import telegram_bot
+
+    approver = telegram_approver()
+    if approver is None:
+        return None
+    bot = telegram_bot.TelegramApprovals(cfg, live_flag, *approver)
+    bot.start()
+    return bot
+
+
 def watch_cycle(args: argparse.Namespace, cfg: Config, journal: Journal, channels: list) -> int:
     """One wake-up: scan, report fills/closures, then alert (or demo-auto-send) every new ticket."""
     live = live_enabled(cfg, args.live)
@@ -1262,9 +1294,10 @@ def watch_cycle(args: argparse.Namespace, cfg: Config, journal: Journal, channel
         god_state = god.load(cfg)
         god_on = god_state.on and (god_state.account in (None, broker.name))
         if args.demo_auto or god_on:
-            outcome = submit_unattended(
-                current.id, broker, journal, cfg, "live" if live_for(current.symbol) else "paper", god_mode=god_on
-            )
+            with SEND_LOCK:
+                outcome = submit_unattended(
+                    current.id, broker, journal, cfg, "live" if live_for(current.symbol) else "paper", god_mode=god_on
+                )
             if outcome.status == "rejected":
                 for line in outcome.lines:
                     print(line)
@@ -1304,12 +1337,22 @@ def watch_cycle(args: argparse.Namespace, cfg: Config, journal: Journal, channel
         if not journal.claim_notification(current.id, "new"):
             continue
         command = f"tradeagent execute {current.id}" + (" --live" if live_for(current.symbol) else "")
+        buttons = notify.ticket_buttons(current.id) if getattr(args, "telegram_buttons", False) else ()
+        headline = approval_headline(broker, live=live_for(current.symbol))
         action = (
             "Onaylamak için bilgisayarınızda şu komutu çalıştırın, ekrandaki son kontrolden sonra ONAY yazın:\n"
             f"  {command}\nOnaylamazsanız hiçbir emir gönderilmez. Gönderilen giriş "
             f"{cfg.execution.entry_expiry_minutes} dk içinde dolmazsa ya da fiyat önce hedefe giderse iptal edilir."
         )
-        alert = notify.ticket_alert(prepared, equity=state.equity, action=action, **details)
+        if buttons:
+            action = (
+                "Telefondan: aşağıdaki ✅ Onayla düğmesi paneldeki Onayla ile aynı kontrolleri yapıp emri gönderir; "
+                "✖ Reddet bileti kapatır.\nYa da bilgisayardan:\n" + action
+            )
+        if "GERÇEK PARA" in headline:
+            action = "DİKKAT: GERÇEK PARA hesabı - onaylanan emir gerçek parayla gönderilir.\n" + action
+        alert = notify.ticket_alert(prepared, equity=state.equity, action=action, headline=headline, buttons=buttons,
+                                    **details)
         _send(channels, alert)
     return len(symbols)
 
@@ -1361,18 +1404,41 @@ def cmd_watch(args: argparse.Namespace, cfg: Config) -> int:
                 print(f"  - {problem}")
             return EXIT_REJECTED
     load_dotenv(_env_path(cfg))  # Telegram credentials (and API keys for --live)
-    channels = [*notify.notifiers_from_env(desktop=not args.no_desktop), notify.FileNotifier(cfg.data_dir / panel.ALERTS_FILE)]
+    from tradeagent import telegram_bot
+
+    token, chat_id = notify.telegram_settings()
+    approver = telegram_approver()
+    if token and chat_id and notify.telegram_approvals_enabled() and approver is None:
+        print("Uyarı: Telegram onay düğmeleri kapalı - TELEGRAM_CHAT_ID kendi özel sohbetinizin numarası "
+              "(pozitif sayı) olmalı; grup sohbetinden onay verilemez.")
+    args.telegram_buttons = approver is not None
+    recorder = telegram_bot.ButtonStore(cfg.data_dir).remember if approver is not None else None
+    channels = [
+        *notify.notifiers_from_env(desktop=not args.no_desktop, on_telegram_sent=recorder),
+        notify.FileNotifier(cfg.data_dir / panel.ALERTS_FILE),
+    ]
     if args.demo_auto:
         behaviour = "DEMO OTOMATİK: uygun bilet onay beklemeden demo/paper hesaba gönderilir"
+    elif approver is not None:
+        behaviour = "BİLDİRİM: bilet bildirilir, emir yalnızca sizin onayınızla gider (Telegram Onayla, panel ya da execute + ONAY)"
     else:
         behaviour = "BİLDİRİM: bilet bildirilir, emir yalnızca sizin execute + ONAY onayınızla gider"
     account = ("canlı ayar: " + ("kripto demo" if cfg.crypto.testnet else "kripto GERÇEK PARA")) if live else "yerel paper"
+    approvals = None
+    if approver is None:
+        buttons_line = "kapalı"
+    elif args.once or args.no_telegram_bot:
+        buttons_line = "açık; düğmeleri ayrı çalışan 'telegram-bot' komutu dinler"
+    else:
+        approvals = start_telegram_approvals(cfg, args.live)
+        buttons_line = "açık; bu bilgisayar dinliyor" if approvals is not None else "kapalı"
     _send(
         channels,
         notify.Alert(
             "tradeagent izleme başladı",
             f"Semboller: {label}\nZaman dilimi: {args.tf} (bias {args.htf}), her {interval} dk\n"
-            f"Mod: {behaviour}\nHesap: {account}\nKanallar: {', '.join(c.name for c in channels)}",
+            f"Mod: {behaviour}\nHesap: {account}\nKanallar: {', '.join(c.name for c in channels)}\n"
+            f"Telegram Onayla/Reddet düğmeleri: {buttons_line}",
         ),
     )
     journal = Journal(cfg.journal_path)
@@ -1420,6 +1486,8 @@ def cmd_watch(args: argparse.Namespace, cfg: Config) -> int:
         print("İzleme durduruldu.")
         return EXIT_OK
     finally:
+        if approvals is not None:
+            approvals.stop()
         journal.close()
 
 
@@ -1589,6 +1657,35 @@ def cmd_telegram_chatid(args: argparse.Namespace, cfg: Config) -> int:
     return EXIT_OK
 
 
+def cmd_telegram_bot(args: argparse.Namespace, cfg: Config) -> int:
+    """Only the Telegram approval poller, in the foreground (debugging or a separate service)."""
+    from tradeagent import telegram_bot
+
+    load_dotenv(_env_path(cfg))
+    notice = gate_notice(cfg, args.live)
+    if notice:
+        print(notice)
+    token, chat_id = notify.telegram_settings()
+    if not token or not chat_id:
+        print(f"TELEGRAM_BOT_TOKEN ve TELEGRAM_CHAT_ID gerekli: {_env_path(cfg)} (docs/TELEGRAM.md).")
+        return EXIT_ABORTED
+    if not notify.telegram_approvals_enabled():
+        print("TELEGRAM_APPROVALS kapalı (.env); onay botu çalıştırılmadı.")
+        return EXIT_ABORTED
+    user = telegram_bot.private_user_id(chat_id)
+    if user is None:
+        print("TELEGRAM_CHAT_ID kendi özel sohbetinizin numarası (pozitif sayı) olmalı; grup sohbetinden onay verilemez.")
+        return EXIT_REJECTED
+    bot = telegram_bot.TelegramApprovals(cfg, args.live, token, user)
+    print(f"Telegram onay botu çalışıyor. İşlemler: {panel.account_info(cfg, args.live)['label']}.")
+    print("Bu botu yalnızca bir yerde çalıştırın (watch de dinliyorsa: watch --no-telegram-bot). Durdurmak için Ctrl+C.")
+    try:
+        bot.run()
+    except KeyboardInterrupt:
+        print("Telegram onay botu durduruldu.")
+    return EXIT_OK
+
+
 # --- entry point --------------------------------------------------------------------------------------------
 
 
@@ -1632,6 +1729,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("telegram-chatid", help="botunuza yazan sohbetlerin chat id'lerini listeler")
 
+    telegram_cmd = sub.add_parser("telegram-bot", help="yalnızca Telegram Onayla/Reddet düğmelerini dinler (ayrı servis veya deneme)")
+    telegram_cmd.add_argument("--live", action="store_true", help="onaylar config'deki canlı/demo hesaba gitsin (ayrıca mode: live)")
+
     panel_cmd = sub.add_parser("panel", help="canlı panel: http://127.0.0.1:8765 (izleme, onay, iptal, acil durdurma)")
     panel_cmd.add_argument("--port", type=int, default=panel.DEFAULT_PORT, help=f"port (varsayılan {panel.DEFAULT_PORT})")
     panel_cmd.add_argument("--no-browser", action="store_true", help="tarayıcıyı otomatik açma")
@@ -1649,6 +1749,11 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument("--once", action="store_true", help="tek tarama yapıp çık (Görev Zamanlayıcı için)")
     watch.add_argument("--no-desktop", action="store_true", help="Windows masaüstü bildirimini kapat")
     watch.add_argument("--live", action="store_true", help="hesap olarak config'deki canlı/demo broker'ı kullan")
+    watch.add_argument(
+        "--no-telegram-bot",
+        action="store_true",
+        help="Telegram Onayla/Reddet düğmelerini bu süreçte dinleme (ayrı bir 'telegram-bot' servisi dinliyorsa)",
+    )
     watch.add_argument(
         "--demo-auto",
         action="store_true",
@@ -1676,6 +1781,7 @@ COMMANDS = {
     "check": cmd_check,
     "notify-test": cmd_notify_test,
     "telegram-chatid": cmd_telegram_chatid,
+    "telegram-bot": cmd_telegram_bot,
     "panel": cmd_panel,
     "risk-calc": cmd_risk_calc,
 }

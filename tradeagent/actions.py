@@ -141,15 +141,17 @@ def preview(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
         journal.close()
 
 
-def execute(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
+def execute(cfg, live: bool, body: dict[str, Any], *, source: str = "panel") -> dict[str, Any]:
+    """The single-click approval. ``source`` names where the click came from in the journal notes
+    (the panel, or the Telegram button, which uses exactly this path)."""
     journal = Journal(cfg.journal_path)
     try:
         ticket = _load(journal, body.get("ticket_id"), status="new")
         broker, prepared, state, reasons, warnings = _prepared(cfg, live, journal, ticket)
         if reasons:
-            journal.add_ticket_note(ticket.id, "panel onayı reddedildi: " + " | ".join(reasons))
+            journal.add_ticket_note(ticket.id, f"{source} onayı reddedildi: " + " | ".join(reasons))
             raise ActionError(409, "Bu emir gönderilemez; hiçbir emir gönderilmedi.", {"reasons": reasons})
-        note = "panelden onaylandı (tıklama)"
+        note = "panelden onaylandı (tıklama)" if source == "panel" else f"{source} üzerinden onaylandı (düğme)"
         if warnings:
             note += "; kullanıcı uyarıları gördü: " + " | ".join(warnings)
         journal.add_ticket_note(ticket.id, note)
@@ -164,11 +166,12 @@ def execute(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
         journal.close()
 
 
-def dismiss(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
+def dismiss(cfg, live: bool, body: dict[str, Any], *, source: str = "panel") -> dict[str, Any]:
     journal = Journal(cfg.journal_path)
     try:
         ticket = _load(journal, body.get("ticket_id"), status="new")
-        journal.set_ticket_status(ticket.id, "canceled", note="panelden reddedildi; gönderilmedi")
+        where = "panelden" if source == "panel" else f"{source} üzerinden"
+        journal.set_ticket_status(ticket.id, "canceled", note=f"{where} reddedildi; gönderilmedi")
         return {"status": "canceled"}
     finally:
         journal.close()
