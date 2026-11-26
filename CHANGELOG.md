@@ -11,23 +11,20 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [
 - Rehber: `docs/SUNUCU.md` (yeni başlayanlar için adım adım).
 - **Borsada gerçekleşen kâr/zarar** (Geçmiş sayfası): Binance hesabının gelir geçmişinden (gerçekleşen K/Z, komisyon, funding) her kapanış; kaynağı (Ajan / Panelden elle / Binance'ta elle) ve kısmi kapanış rozetiyle, altında Kâr/zarar, Komisyon, Funding ve Net toplamları. Borsa okunamazsa ajanın günlüğü gösterilir ve nedeni yazılır.
 - **Adım adım ilerleme** (Hedef kartı): her kapanıştan sonraki sermayeyi basamak basamak çizen küçük grafik, başlangıç ve hedef çizgileri, "N kapanış · K kazanç · Z kayıp" özeti.
+- **Kademeli kâr alma**: hedefe tek seferde değil adım adım gidilir. Fiyat 1R lehe gidince pozisyonun yarısı kârla kapanır (`execution.partial_exit_pct` %50, `execution.partial_exit_r` 1.0; 0 = kapalı), kalanı hedefe kadar devam eder. İlk kâr alınınca stop girişe (komisyon dahil) çekilir (`execution.breakeven_after_partial`); kalan pozisyon artık zarar etmez. Binance'te ayrı bir reduce-only kâr emri (`tp1`) girişten önce konur; `watch` stop'u taşır ve Telegram'a "Kısmi kâr alındı" bildirimi gönderir. Fiyat girişin gerisindeyse eski stop yerinde kalır ve bir sonraki turda yeniden denenir. Paper simülasyonu da aynı şekilde çalışır. Pozisyon çok küçükse ikiye bölünemez ve tek hedef kullanılır.
+- Onay penceresinde "Kademeli kâr" satırı ve "Neden bu işlem?" açıklamasında "Kademeli kâr alma" adımı.
+- Grafikte kurulumun gerekçesi çizilir: süpürülen likidite (sarı kesikli, süpürmenin ucunda halka), yön değişimi (MSS, mor kesikli), FVG kutusu, giriş, stop, hedef, varsa kısmi kâr ve likidasyon; sağda kırmızı risk ve yeşil kazanç alanı. Grafiğin altında her işaretin tek satırlık açıklaması ve "Çizimleri göster" kutusu. Pozisyonlar sayfasındaki grafik de bu çizimleri kullanır.
+- `/api/candles` isteğe bağlı `ticket_id` alır ve biletin seviyelerini (`levels`) döndürür.
+- **Telegram'dan onay**: onay bekleyen her fırsat mesajının altında **✅ Onayla** / **✖ Reddet** düğmeleri. Onayla, panelin tek tık onayıyla aynı yoldan gönderir (aynı hesap, sert kurallar, bayat bilet ve gönderim öncesi son kontrol); sonuç mesaja cevap olarak gelir. Yalnızca `TELEGRAM_CHAT_ID`'deki kendi hesabınızın basışı işlenir, başkasına "Yetkisiz" denir. Aynı bilet iki kez gönderilmez (watch ile ortak kilit + journal'da son durum kontrolü). Başka yoldan sonuçlanan biletlerin düğmeleri kendiliğinden kalkar. Gerçek para hesabındaki fırsatların başlığında "GERÇEK PARA" yazar.
+- Bot komutları: `/durum` (özsermaye, hedef sermayesi, açık pozisyonlar, god mode, bekleyen biletler) ve `/godkapat`. God mode'u açan bir Telegram komutu yoktur.
 
 ### Değişti
 - Sanal hesap (hedef), god mode sermayesi ve hedef ilerlemesi artık yalnız ajanın biletlerini değil, hesaptaki tüm gerçekleşen kâr/zararı sayar: Binance'ta elle yapılan işlemler, kısmi kapanışlar, komisyon ve funding dahil. Borsa bu bilgiyi veremezse eskisi gibi ajanın günlüğü kullanılır.
 - R tabanlı istatistikler "ajan biletleri" olarak etiketlendi; Geçmiş'teki bilet listesi "Ajan biletleri" oldu.
-- **Kademeli kâr alma**: hedefe tek seferde değil adım adım gidilir. Fiyat 1R lehe gidince pozisyonun yarısı kârla kapanır (`execution.partial_exit_pct` %50, `execution.partial_exit_r` 1.0; 0 = kapalı), kalanı hedefe kadar devam eder. İlk kâr alınınca stop girişe (komisyon dahil) çekilir (`execution.breakeven_after_partial`); kalan pozisyon artık zarar etmez. Binance'te ayrı bir reduce-only kâr emri (`tp1`) girişten önce konur; `watch` stop'u taşır ve Telegram'a "Kısmi kâr alındı" bildirimi gönderir. Fiyat girişin gerisindeyse eski stop yerinde kalır ve bir sonraki turda yeniden denenir. Paper simülasyonu da aynı şekilde çalışır. Pozisyon çok küçükse ikiye bölünemez ve tek hedef kullanılır.
-- Onay penceresinde "Kademeli kâr" satırı ve "Neden bu işlem?" açıklamasında "Kademeli kâr alma" adımı.
-
 - Panelden hedef değiştirilirken açık bir `tp1` emri yerinde kalır; yeni hedef yalnızca kalan miktarı kapsar.
 - Kısmi kâr + girişte stop ile biten işlemler geçmişte "kademeli kâr" olarak görünür.
-- Grafikte kurulumun gerekçesi çizilir: süpürülen likidite (sarı kesikli, süpürmenin ucunda halka), yön değişimi (MSS, mor kesikli), FVG kutusu, giriş, stop, hedef, varsa kısmi kâr ve likidasyon; sağda kırmızı risk ve yeşil kazanç alanı. Grafiğin altında her işaretin tek satırlık açıklaması ve "Çizimleri göster" kutusu. Pozisyonlar sayfasındaki grafik de bu çizimleri kullanır.
-- `/api/candles` isteğe bağlı `ticket_id` alır ve biletin seviyelerini (`levels`) döndürür.
-
 - God mode anahtarı yeniden tasarlandı: saydam bir kutuda solda insan (normal), sağda şeytan (god) simgesi; açıkken parlak kırmızı. Yanında "Normal" / "GOD" yazısı.
-- **Telegram'dan onay**: onay bekleyen her fırsat mesajının altında **✅ Onayla** / **✖ Reddet** düğmeleri. Onayla, panelin tek tık onayıyla aynı yoldan gönderir (aynı hesap, sert kurallar, bayat bilet ve gönderim öncesi son kontrol); sonuç mesaja cevap olarak gelir. Yalnızca `TELEGRAM_CHAT_ID`'deki kendi hesabınızın basışı işlenir, başkasına "Yetkisiz" denir. Aynı bilet iki kez gönderilmez (watch ile ortak kilit + journal'da son durum kontrolü). Başka yoldan sonuçlanan biletlerin düğmeleri kendiliğinden kalkar. Gerçek para hesabındaki fırsatların başlığında "GERÇEK PARA" yazar.
-- Bot komutları: `/durum` (özsermaye, hedef sermayesi, açık pozisyonlar, god mode, bekleyen biletler) ve `/godkapat`. God mode'u açan bir Telegram komutu yoktur.
 - `tradeagent telegram-bot [--live]`: yalnızca düğmeleri dinler (ayrı servis veya deneme); `watch --no-telegram-bot` ile birlikte kullanılır. `.env`: `TELEGRAM_APPROVALS=false` düğmeleri kapatır.
-
 - `watch`, Telegram tanımlıysa düğmeleri kendisi dinler (`--once` hariç). Aynı bot iki yerde dinlenirse açık bir uyarı yazılır ve yeniden denenir.
 
 ## [0.11.0] - 2026-11-26

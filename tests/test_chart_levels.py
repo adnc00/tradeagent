@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tradeagent import actions, cli
+from tradeagent import actions, cli, exits
 from tradeagent.config import load_config
 from tradeagent.journal import Journal
 from tradeagent.models import OrderTicket
@@ -62,7 +62,8 @@ def test_candles_of_a_scanned_ticket_carry_the_setup_reasoning(config_path):
     assert levels["mss_at"] == int(setup.mss_at.timestamp() * 1000)
     assert (levels["fvg_top"], levels["fvg_bottom"]) == (setup.fvg_top, setup.fvg_bottom)
     assert "liquidation" not in levels  # spot ticket: no liquidation
-    assert "tp1" not in levels  # filled by the staged take-profit feature when it exists
+    plan = exits.plan_for_ticket(ticket, cfg, None)
+    assert plan is not None and levels["tp1"] == plan.tp1_price  # staged take-profit: the first partial exit
     first, last = body["candles"][0][0], body["candles"][-1][0]
     assert first <= levels["mss_at"] <= last  # the synthetic MSS sits inside the 120-candle window
 
@@ -70,7 +71,7 @@ def test_candles_of_a_scanned_ticket_carry_the_setup_reasoning(config_path):
 def test_a_manual_ticket_gets_only_entry_stop_and_target(config_path):
     save_manual(config_path)
     body = actions.candles(load_config(config_path), False, {"symbol": "BTC/USDT", "ticket_id": "T-MCHART01"})
-    assert body["levels"] == {"entry": 100.0, "stop": 95.0, "target": 110.0, "side": "long"}
+    assert body["levels"] == {"entry": 100.0, "stop": 95.0, "target": 110.0, "side": "long"}  # qty 0: no partial plan
 
 
 def test_a_futures_ticket_includes_its_liquidation_price(config_path):

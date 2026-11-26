@@ -409,7 +409,7 @@ def protect(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
 def _chart_levels(cfg, ticket_id: object) -> dict[str, Any] | None:
     """The price levels the dialog chart draws for a ticket: its orders and, for a scanned ticket, the
     setup's reasoning (swept liquidity, market structure shift, fair value gap). ``None`` when the
-    journal has no such ticket. A ``tp1`` key (partial take-profit) is left for the staged exit to add."""
+    journal has no such ticket. ``tp1`` is the staged take-profit's first partial exit, when it has one."""
     from tradeagent.explain import _LEVEL_TR
     from tradeagent.risk import liquidation_price
 
@@ -433,6 +433,9 @@ def _chart_levels(cfg, ticket_id: object) -> dict[str, Any] | None:
             "mss_level": setup.mss_level, "mss_at": int(setup.mss_at.timestamp() * 1000),
             "fvg_top": setup.fvg_top, "fvg_bottom": setup.fvg_bottom,
         })
+    plan = plan_for_ticket(ticket, cfg, None) if ticket.qty > 0 else None
+    if plan is not None:
+        levels["tp1"] = plan.tp1_price
     return levels
 
 
