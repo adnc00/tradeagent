@@ -2,6 +2,14 @@
 
 Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [SemVer](https://semver.org/lang/tr/).
 
+## [0.12.0] - 2026-11-27
+
+### Eklendi
+- **7/24 sunucu kiti** (bilgisayar kapalıyken de çalışma): `deploy/install.sh` bir Linux VPS'i (Hostinger KVM, Ubuntu 24.04/22.04) tek komutla kurar: saat eşitleme, Python 3.14, `tradeagent` kullanıcısı, özel depo için salt okunur GitHub deploy key, yalnızca SSH'a izin veren güvenlik duvarı, otomatik güvenlik güncellemeleri. `config.yaml` ve `.env` yüklenmeden servisleri başlatmaz.
+- systemd servisleri: `tradeagent-watch` (Windows görevindeki `watch` komutunun aynısı) ve `tradeagent-panel` (yalnızca 127.0.0.1:8765); açılışta kendiliğinden başlar, çökünce 15 sn sonra yeniden başlar, kayıtlar journald'da. `deploy/update.sh` (güncelle ve yeniden başlat), `deploy/backup.sh` + günlük zamanlayıcı (journal yedeği, 14 gün).
+- Windows yardımcıları: `scripts/Send-ToServer.ps1` (ayarları ve journal'ı SSH ile yükler; sunucudaki journal'ın üzerine kendiliğinden yazmaz), `scripts/Open-ServerPanel.ps1` (sunucudaki paneli SSH tüneliyle açar), `scripts/Disable-LocalWatch.ps1` (bilgisayardaki izleme görevini kapatır).
+- Rehber: `docs/SUNUCU.md` (yeni başlayanlar için adım adım).
+
 ## [0.11.0] - 2026-11-26
 
 ### Eklendi

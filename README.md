@@ -11,13 +11,15 @@
 | `tradeagent/notify.py` | Bildirim metni ve kanallar: konsol, Telegram, Windows bildirimi, panel kaydı |
 | `tradeagent/universe.py` | `--universe`: borsadaki tüm pariteler, hacme göre |
 | `tradeagent/panel.py`, `panel.html` | Salt okunur canlı panel (yerel web sunucusu) |
-| `docs/` | Telegram ve Binance Demo Trading kurulum rehberleri |
+| `docs/` | Telegram, Binance Demo Trading ve 7/24 sunucu kurulum rehberleri |
+| `deploy/` | Linux sunucu (VPS) kiti: `install.sh`, `update.sh`, `backup.sh`, systemd servisleri |
 | `tradeagent/ict.py` | ICT dedektörleri: swing, FVG, likidite, MSS, daily bias, killzone |
 | `tradeagent/scanner.py` | Mumlardan kurulum → risk motoru → bilet |
 | `tradeagent/risk.py` | Pozisyon büyüklüğü, likidasyon, ön-işlem kontrolleri |
 | `tradeagent/journal.py` | SQLite günlük, bildirim kaydı, R istatistikleri |
 | `tradeagent/brokers/` | `paper.py` (yerel), `ccxt_broker.py` (Binance futures), `alpaca_broker.py` (ABD hisse), `data.py` (veri) |
 | `scripts/install-watch-task.ps1` | `watch`'u Windows Görev Zamanlayıcı'ya ekler (oturum açınca başlar) |
+| `scripts/Send-ToServer.ps1`, `Open-ServerPanel.ps1`, `Disable-LocalWatch.ps1` | Sunucuya ayar/journal yükleme, sunucudaki paneli SSH tüneliyle açma, yerel izlemeyi kapatma |
 | `config.example.yaml`, `.env.example` | Ayar ve anahtar şablonları (gerçekleri GitHub'a gitmez) |
 | `tests/` | pytest; ağ gerektirmeyen testler `-m "not network"` |
 
@@ -183,6 +185,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-watch-task.ps1 -Remov
 ```
 
 Görev oturum açıldığında başlar, çökerse 1 dakika sonra yeniden başlar ve çıktıyı `data/watch.log` dosyasına yazar. Bilgisayar **uykuya geçerse izleme durur**: Ayarlar → Sistem → Güç bölümünden prize takılıyken uykuyu "Hiçbir zaman" yapın. 7/24 kesintisiz çalışma için sabit IP'li bir VPS daha güvenilirdir (Binance API anahtarına o IP'yi beyaz liste olarak ekleyin).
+
+### 7/24 sunucuda çalıştırma
+
+Bilgisayar kapalıyken de fırsatları kaçırmamak için ajan bir Linux VPS'te (ör. Hostinger KVM, Ubuntu 24.04) çalışır. Paylaşımlı web hosting bunun için uygun değildir: sürekli çalışan bir Python sürecine izin vermez. Adım adım rehber: [docs/SUNUCU.md](docs/SUNUCU.md).
+
+- `deploy/install.sh` sunucuyu tek komutla kurar: saat eşitleme, Python 3.14, ayrı `tradeagent` kullanıcısı, özel depo için salt okunur deploy key, yalnızca SSH'a izin veren güvenlik duvarı, otomatik güvenlik güncellemeleri, günlük journal yedeği.
+- İki systemd servisi: `tradeagent-watch` (Windows görevindeki komutun aynısı) ve `tradeagent-panel` (yalnızca 127.0.0.1:8765). Sunucu açılınca kendiliğinden başlarlar, çökerlerse 15 sn sonra yeniden başlarlar. Kayıtlar: `journalctl -u tradeagent-watch -f`.
+- Windows'tan: `scripts\Send-ToServer.ps1` (`config.yaml`, `.env` ve journal'ı SSH ile yükler), `scripts\Open-ServerPanel.ps1` (paneli SSH tüneliyle açar; panel internete açılmaz), `scripts\Disable-LocalWatch.ps1` (bilgisayardaki görevi kapatır: iki makine aynı anda işlem açmamalı).
 
 ### Neden bu işlem? (yeni başlayanlar için)
 

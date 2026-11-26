@@ -1,0 +1,18 @@
+# Günlük journal yedeği (tradeagent-backup.timer tetikler). Elle: sudo systemctl start tradeagent-backup
+
+[Unit]
+Description=tradeagent journal yedeği
+
+[Service]
+Type=oneshot
+User=tradeagent
+Group=tradeagent
+Environment=PYTHON=/opt/tradeagent/venv/bin/python
+ExecStart=/bin/bash /opt/tradeagent/app/deploy/backup.sh
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# SQLite may touch the -wal/-shm files next to the journal while it reads.
+ReadWritePaths=/opt/tradeagent/app/data /opt/tradeagent/backups
+UMask=0077

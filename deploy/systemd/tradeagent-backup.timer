@@ -1,0 +1,12 @@
+# Her gün bir kez journal yedeği; sunucu o saatte kapalıysa açılınca yapılır (Persistent).
+
+[Unit]
+Description=tradeagent günlük journal yedeği
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

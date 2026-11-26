@@ -1,0 +1,38 @@
+# tradeagent canlı panel (sunucu). Yalnızca 127.0.0.1:8765'te dinler; internete hiç açılmaz.
+# Bilgisayarınızdan SSH tüneliyle açın: scripts/Open-ServerPanel.ps1
+# Kayıtlar: journalctl -u tradeagent-panel -f
+
+[Unit]
+Description=tradeagent canlı panel (127.0.0.1:8765)
+Wants=network-online.target
+After=network-online.target time-sync.target
+ConditionPathExists=/opt/tradeagent/app/config.yaml
+ConditionPathExists=/opt/tradeagent/app/.env
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=tradeagent
+Group=tradeagent
+WorkingDirectory=/opt/tradeagent/app
+Environment=PYTHONUNBUFFERED=1
+Environment=XDG_CACHE_HOME=/var/cache/tradeagent
+ExecStart=/opt/tradeagent/venv/bin/tradeagent --config /opt/tradeagent/app/config.yaml panel --live --no-browser --port 8765
+Restart=always
+RestartSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/opt/tradeagent/app/data
+CacheDirectory=tradeagent
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
