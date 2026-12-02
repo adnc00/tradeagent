@@ -978,7 +978,7 @@ $("dlg-draw").addEventListener("change", (e) => {
   chartMarks = e.target.checked;
   $("dlg-svg").classList.toggle("no-marks", !chartMarks);
 });
-// `known` holds the levels the page already has (entry, stop, target, liquidation, side); with a ticket id
+// `known` holds the levels the page already has (entry, stop, target, tp1, liquidation, side); with a ticket id
 // the server adds the setup's reasoning. The page's own values win (they are the venue-rounded ones).
 async function showChart(symbol, known, timeframe, ticketId) {
   const box = $("dlg-chart"), tfBox = $("dlg-tf");
@@ -995,6 +995,7 @@ async function showChart(symbol, known, timeframe, ticketId) {
   if (!$("dlg").open) return;
   const levels = Object.assign({}, (r.ok && r.data.levels) || {});
   for (const [k, v] of Object.entries(known || {})) if (v != null) levels[k] = v;
+  if (known && "tp1" in known && known.tp1 == null) delete levels.tp1;  // the preview found no staged exit
   drawCandles($("dlg-svg"), r.ok ? r.data.candles : [], levels);
   renderLegend(r.ok && r.data.candles.length ? levels : {});
 }
@@ -1361,7 +1362,7 @@ function showPreview(data) {
       return { message: (r.data.error || "Gönderilemedi") + (extra ? " " + extra : ""), tone: "bad", done: r.status === 409 };
     },
   });
-  showChart(t.symbol, { entry: t.entry, stop: t.stop, target: t.targets[0], liquidation: m.liquidation, side: t.side },
+  showChart(t.symbol, { entry: t.entry, stop: t.stop, target: t.targets[0], tp1: data.tp1_price, liquidation: m.liquidation, side: t.side },
     t.timeframe && ["5m", "15m", "1h", "4h"].includes(t.timeframe) ? t.timeframe : "15m", id);
 }
 async function approveFlow(id) {

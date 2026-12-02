@@ -27,6 +27,13 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [
 - `tradeagent telegram-bot [--live]`: yalnızca düğmeleri dinler (ayrı servis veya deneme); `watch --no-telegram-bot` ile birlikte kullanılır. `.env`: `TELEGRAM_APPROVALS=false` düğmeleri kapatır.
 - `watch`, Telegram tanımlıysa düğmeleri kendisi dinler (`--once` hariç). Aynı bot iki yerde dinlenirse açık bir uyarı yazılır ve yeniden denenir.
 
+### Düzeltildi
+- Giriş dolmadan fiyat ilk kâr hedefine (`tp1`) ulaşırsa giriş ve koruyucu emirler iptal edilir (hedef 1'de olduğu gibi). Önceden borsadaki `tp1` emri pozisyon yokken tetiklenip boşa gidiyor, giriş sonradan dolunca pozisyonun yarısı kâr emri olmadan kalıyordu. Paper simülasyonu da aynı kuralı uygular.
+- Tetiklenen ama hiçbir şey kapatmayan bir `tp1` emri artık "Kısmi kâr alındı" sayılmaz: yalnızca borsanın bildirdiği gerçekleşen miktar sayılır; bildirilmezse pozisyonun gerçekten küçüldüğü kontrol edilir. Sahte bildirim gitmez, stop boşuna taşınmaz.
+- Fiyatı `tp1`'i zaten geçmiş (ama hedefe ulaşmamış) bir bilet gönderilmez ve nedeni yazılır. Önceden borsa `tp1` emrini reddediyor (-2021), bütün bilet geri alınıyordu; god mode her taramada yeniden deniyordu.
+- Kısmi kârdan sonra stop girişe çekilirken borsada iki stop varsa en iyisine bakılır; kullanıcının yükselttiği daha iyi stop artık iptal edilmez.
+- Grafikteki "Kısmi kâr" çizgisi: elle açılan (Yeni işlem) biletlerde de çizilir, onay penceresi kendi hesapladığı `tp1`'i grafiğe verir; gönderilmiş biletlerde borsaya konan (tick'e yuvarlanmış) `tp1` çizilir ve `tp1` dolunca kalkar.
+
 ## [0.11.0] - 2026-11-26
 
 ### Eklendi

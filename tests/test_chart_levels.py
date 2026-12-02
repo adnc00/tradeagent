@@ -68,10 +68,11 @@ def test_candles_of_a_scanned_ticket_carry_the_setup_reasoning(config_path):
     assert first <= levels["mss_at"] <= last  # the synthetic MSS sits inside the 120-candle window
 
 
-def test_a_manual_ticket_gets_only_entry_stop_and_target(config_path):
+def test_a_manual_ticket_gets_its_orders_and_the_price_only_partial_plan(config_path):
     save_manual(config_path)
     body = actions.candles(load_config(config_path), False, {"symbol": "BTC/USDT", "ticket_id": "T-MCHART01"})
-    assert body["levels"] == {"entry": 100.0, "stop": 95.0, "target": 110.0, "side": "long"}  # qty 0: no partial plan
+    # qty 0 until the preview sizes it: tp1 is planned on price alone (1R from the entry)
+    assert body["levels"] == {"entry": 100.0, "stop": 95.0, "target": 110.0, "side": "long", "tp1": 105.0}
 
 
 def test_a_futures_ticket_includes_its_liquidation_price(config_path):
