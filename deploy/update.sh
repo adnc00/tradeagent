@@ -17,6 +17,21 @@ say() { printf '\n==> %s\n' "$*"; }
 die() { printf '\nHATA: %s\n' "$*" >&2; exit 1; }
 # Run as the service user with its own HOME and working directory (root's /root is unreadable to it).
 as_app() { (cd "$BASE_DIR" && runuser -u "$APP_USER" -- env HOME="$BASE_DIR" GIT_SSH_COMMAND="$GIT_SSH_COMMAND" "$@"); }
+# Both services must still be running a few seconds after a restart; otherwise show why (last log lines).
+services_ok() {
+    local unit state ok=0
+    for unit in tradeagent-watch tradeagent-panel; do
+        state="$(systemctl is-active "$unit" || true)"
+        if [[ "$state" == "active" ]]; then
+            echo "$unit: çalışıyor"
+        else
+            ok=1
+            echo "UYARI: $unit çalışmıyor (durum: ${state:-bilinmiyor}). Son kayıtlar:"
+            journalctl -u "$unit" -n 30 --no-pager || true
+        fi
+    done
+    return "$ok"
+}
 
 main() {
     [[ $EUID -eq 0 ]] || die "root olarak çalıştırın: sudo bash $0"
@@ -52,9 +67,12 @@ main() {
     fi
     say "Servisler yeniden başlatılıyor"
     systemctl restart tradeagent-watch tradeagent-panel
-    sleep 5
+    sleep 10
     systemctl status --no-pager --lines=5 tradeagent-watch tradeagent-panel || true
     echo
+    if ! services_ok; then
+        die "Servis yeniden başlatıldı ama çalışmıyor; nedeni yukarıdaki kayıtlarda (docs/SUNUCU.md, 18. adım)."
+    fi
     echo "Kayıtları izlemek için: journalctl -u tradeagent-watch -f"
 }
 

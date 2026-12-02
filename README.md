@@ -194,7 +194,7 @@ Görev oturum açıldığında başlar, çökerse 1 dakika sonra yeniden başlar
 Bilgisayar kapalıyken de fırsatları kaçırmamak için ajan bir Linux VPS'te (ör. Hostinger KVM, Ubuntu 24.04) çalışır. Paylaşımlı web hosting bunun için uygun değildir: sürekli çalışan bir Python sürecine izin vermez. Adım adım rehber: [docs/SUNUCU.md](docs/SUNUCU.md).
 
 - `deploy/install.sh` sunucuyu tek komutla kurar: saat eşitleme, Python 3.14, ayrı `tradeagent` kullanıcısı, özel depo için salt okunur deploy key, yalnızca SSH'a izin veren güvenlik duvarı, otomatik güvenlik güncellemeleri, günlük journal yedeği.
-- İki systemd servisi: `tradeagent-watch` (Windows görevindeki komutun aynısı) ve `tradeagent-panel` (yalnızca 127.0.0.1:8765). Sunucu açılınca kendiliğinden başlarlar, çökerlerse 15 sn sonra yeniden başlarlar. Kayıtlar: `journalctl -u tradeagent-watch -f`.
+- İki systemd servisi: `tradeagent-watch` (bildirim modunda izleme: onay Telegram'dan ya da panelden, god mode açıksa onaysız; `--demo-auto` yok, gerçek para hesabında da çalışır) ve `tradeagent-panel` (yalnızca 127.0.0.1:8765). Sunucu açılınca kendiliğinden başlarlar, çökerlerse 15 sn sonra yeniden başlarlar. Kayıtlar: `journalctl -u tradeagent-watch -f`.
 - Windows'tan: `scripts\Send-ToServer.ps1` (`config.yaml`, `.env` ve journal'ı SSH ile yükler), `scripts\Open-ServerPanel.ps1` (paneli SSH tüneliyle açar; panel internete açılmaz), `scripts\Disable-LocalWatch.ps1` (bilgisayardaki görevi kapatır: iki makine aynı anda işlem açmamalı).
 
 ### Neden bu işlem? (yeni başlayanlar için)

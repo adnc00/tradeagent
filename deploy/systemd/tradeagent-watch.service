@@ -1,5 +1,7 @@
 # tradeagent 7/24 izleme (sunucu). deploy/install.sh bu dosyayı /etc/systemd/system/ altına kopyalar.
-# Komut, Windows görevinin aynısıdır: install-watch-task.ps1 -Universe -Live -DemoAuto -Tf "5m,15m"
+# Bildirim modu: bilet Telegram'a gelir, emir Onayla düğmesi ya da panel onayıyla gider; god mode panelden
+# açıksa onaysız gönderir (demo ve gerçek para). --demo-auto bilerek yok: gerçek para hesabında ajan başlamayı
+# reddeder ve tarama, Telegram düğmeleri ve god mode freni hiç çalışmaz.
 # Komutu değiştirmek için bu dosyayı değil ek ayarı düzenleyin (update.sh bu dosyayı her seferinde yeniler):
 #   sudo systemctl edit tradeagent-watch   (docs/SUNUCU.md, "İzleme komutunu değiştirmek")
 # Kayıtlar journald'a gider: journalctl -u tradeagent-watch -f
@@ -20,9 +22,12 @@ Group=tradeagent
 WorkingDirectory=/opt/tradeagent/app
 Environment=PYTHONUNBUFFERED=1
 Environment=XDG_CACHE_HOME=/var/cache/tradeagent
-ExecStart=/opt/tradeagent/venv/bin/tradeagent --config /opt/tradeagent/app/config.yaml watch --universe --tf 5m,15m --htf 1d --live --demo-auto --no-desktop
+ExecStart=/opt/tradeagent/venv/bin/tradeagent --config /opt/tradeagent/app/config.yaml watch --universe --tf 5m,15m --htf 1d --live --no-desktop
 Restart=always
 RestartSec=15
+# Exit 2 = refused (bad flags, config error, --demo-auto on real money): permanent, so the unit shows
+# "failed" instead of retrying every 15 s. Errors and crashes (exit 1) are still restarted.
+RestartPreventExitStatus=2
 # Hardening: the process writes only to data/ (journal, state) and its cache directory.
 NoNewPrivileges=yes
 ProtectSystem=strict
