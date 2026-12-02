@@ -379,7 +379,7 @@ class TelegramApprovals:
         self._reply(chat_id, reply)
 
     def status_text(self) -> str:
-        state = panel.build_state(self.cfg, live=self.live)
+        state = panel.build_state(self.cfg, live=self.live, venue=lambda: panel._venue_broker(self.cfg, self.live))
         moment = _now().astimezone(notify.ISTANBUL)
         equity = state["risk"]["equity"]
         lines = [

@@ -65,6 +65,13 @@ _OPEN_STATUSES = ("open", "new", "partially_filled")
 _INCOME_KINDS = {"REALIZED_PNL": "realized", "COMMISSION": "fee", "FUNDING_FEE": "funding"}
 _SETTLE_ASSET = "USDT"
 
+
+def _income_key(raw: dict[str, Any]) -> tuple:
+    """Identity of one income row: the venue's line id, or its content when the id is missing."""
+    if raw.get("tranId") not in (None, ""):
+        return ("tran", str(raw["tranId"]), raw.get("incomeType"), raw.get("symbol"))
+    return ("row", raw.get("time"), raw.get("symbol"), raw.get("incomeType"), raw.get("income"), raw.get("tradeId"))
+
 _GONE_STATUSES = ("canceled", "cancelled", "expired", "rejected")
 
 
@@ -122,7 +129,6 @@ class _LegRejected(Exception):
 class CcxtBroker(Broker):
     _INCOME_PAGE = 1000  # Binance's maximum rows per income request
     _INCOME_MAX_PAGES = 50
-    _INCOME_TTL = 30.0  # seconds; the panel and sizing ask often, previews must stay fast
 
     def __init__(
         self,
@@ -168,7 +174,6 @@ class CcxtBroker(Broker):
             self.environment = "CANLI (gerçek para)"
         self._allowlist = tuple(s for s in allowlist if "/" in s)
         self._markets_loaded = False
-        self._income_cache: dict[int, tuple[float, list[IncomeEvent]]] = {}
 
         self._partial_exit = partial_exit
 
@@ -659,40 +664,62 @@ class CcxtBroker(Broker):
         """Realized P&L, commissions and funding of the whole account (``/fapi/v1/income``).
 
         Transfers, bonuses and every other income type are not P&L and are left out,
-        as are lines in another asset than the settlement currency (e.g. BNB fees).
-        Results are cached for ``_INCOME_TTL`` seconds per start moment.
+        as are P&L and funding lines in another asset than the settlement currency.
+        Commissions paid in another asset (BNB) are converted at its current USDT price
+        (approximate) or, without a price, kept in that asset. Pages restart at the last
+        row's millisecond, so rows sharing it are never skipped (duplicates are dropped);
+        running out of pages raises instead of returning a partial history.
         """
         start = int(since.timestamp() * 1000)
-        now = time.monotonic()
-        cached = self._income_cache.get(start)
-        if cached is not None and now - cached[0] < self._INCOME_TTL:
-            return list(cached[1])
         try:
             if not self._markets_loaded:
                 self._exchange.load_markets()
                 self._markets_loaded = True
             rows: list[dict[str, Any]] = []
+            seen: set[tuple] = set()
             cursor = start
             for _ in range(self._INCOME_MAX_PAGES):
                 page = self._exchange.fapiPrivateGetIncome({"startTime": cursor, "limit": self._INCOME_PAGE})
-                rows.extend(page)
+                for raw in page:
+                    key = _income_key(raw)
+                    if key not in seen:
+                        seen.add(key)
+                        rows.append(raw)
                 if len(page) < self._INCOME_PAGE:
                     break
-                cursor = max(int(r["time"]) for r in page) + 1
+                last = max(int(r["time"]) for r in page)
+                # A full page that ends where it began: the rest of that millisecond is out of reach (more
+                # than a page of rows in one ms), so move on rather than ask for the same page forever.
+                cursor = last if last > cursor else cursor + 1
+            else:
+                raise BrokerError(
+                    f"Borsanın kâr/zarar geçmişi {self._INCOME_MAX_PAGES * self._INCOME_PAGE} satırı aşıyor; "
+                    "eksik toplam kullanılmadı."
+                )
+            prices: dict[str, float | None] = {}
             events = []
             for raw in rows:
                 kind = _INCOME_KINDS.get(str(raw.get("incomeType")))
-                if kind is None or str(raw.get("asset")) != _SETTLE_ASSET:
+                asset = str(raw.get("asset"))
+                if kind is None or (asset != _SETTLE_ASSET and kind != "fee"):
                     continue
+                amount, approx = float(raw["income"]), False
+                if asset != _SETTLE_ASSET:
+                    if asset not in prices:
+                        prices[asset] = self._settle_price(asset)
+                    if prices[asset] is not None:
+                        amount, approx = amount * prices[asset], True
                 market_id = str(raw.get("symbol") or "")
                 events.append(
                     IncomeEvent(
                         time=datetime.fromtimestamp(int(raw["time"]) / 1000.0, UTC),
                         symbol=self._exchange.safe_symbol(market_id, None, None, "swap") if market_id else None,
                         kind=kind,
-                        amount=float(raw["income"]),
+                        amount=amount,
                         trade_id=str(raw["tradeId"]) if raw.get("tradeId") not in (None, "") else None,
-                        asset=_SETTLE_ASSET,
+                        asset=asset,
+                        tran_id=str(raw["tranId"]) if raw.get("tranId") not in (None, "") else None,
+                        approx=approx,
                     )
                 )
         except ccxt.BaseError as exc:
@@ -700,8 +727,15 @@ class CcxtBroker(Broker):
         except (KeyError, TypeError, ValueError) as exc:
             raise BrokerError(f"Borsanın kâr/zarar geçmişi anlaşılamadı: {exc}") from exc
         events.sort(key=lambda e: e.time)
-        self._income_cache[start] = (now, events)
-        return list(events)
+        return events
+
+    def _settle_price(self, asset: str) -> float | None:
+        """Current price of ``asset`` in the settlement currency, or ``None`` when the venue has none."""
+        try:
+            last = (self._exchange.fetch_ticker(f"{asset}/{_SETTLE_ASSET}:{_SETTLE_ASSET}") or {}).get("last")
+            return float(last) if last else None
+        except (ccxt.BaseError, TypeError, ValueError):
+            return None
 
     def _tp1_filled(self, ticket: OrderTicket) -> bool:
         try:

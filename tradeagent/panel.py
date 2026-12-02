@@ -3,7 +3,9 @@
 * Binds to 127.0.0.1 only and refuses requests whose Host header is not this
   server (DNS-rebinding guard).
 * GET ``/`` (the page) and GET ``/api/state`` (JSON) only read: the journal is
-  opened with SQLite's read-only URI mode for them.
+  opened with SQLite's read-only URI mode for them. The one exception is the live
+  account's income history, which ``/api/state`` appends to the journal's income
+  tables (at most one venue call a minute, see ``tradeagent.income``).
 * Actions (``tradeagent.actions``) are POST-only and need all of: a JSON body,
   an Origin of this server, and the secret token that is embedded in the page
   when it is served (a fresh one per panel process). Another web page can
@@ -230,7 +232,8 @@ def _venue_closes(
 
     A close is one fill moment of a symbol (same trade id or same second) that has
     realized P&L; its commission rows belong to it. Commission-only moments are
-    entries (opening fills).
+    entries (opening fills): their fees are added to the symbol's next close, so a
+    close's net P&L carries its share of the opening commission.
     """
     events = sorted(events, key=lambda e: e.time)
     groups: list[dict[str, Any]] = []
@@ -258,14 +261,17 @@ def _venue_closes(
         by_second[second_key] = group
     closes, points = [], [{"time": since.isoformat() if since else None, "equity": start}]
     running, cursor = start, 0
+    entry_fees: dict[Any, float] = {}
     for index, group in enumerate(groups):
         if not group["closing"]:
+            entry_fees[group["symbol"]] = entry_fees.get(group["symbol"], 0.0) + group["fee"]
             continue
         later = next((g for g in groups[index + 1:] if g["symbol"] == group["symbol"]), None)
         ticket = _ticket_at(tickets, group["symbol"], group["time"])
         partial = (later is not None and later["closing"]) or (ticket is not None and ticket["status"] in OPEN_STATUSES)
+        pnl = group["realized"] + group["fee"] + entry_fees.pop(group["symbol"], 0.0)
         closes.append({"time": group["time"].isoformat(), "symbol": group["symbol"],
-                       "pnl": round(group["realized"] + group["fee"], 8), "origin": _origin(ticket), "partial": partial})
+                       "pnl": round(pnl, 8), "origin": _origin(ticket), "partial": partial})
         while cursor < len(events) and events[cursor].time <= group["end"]:
             if events[cursor].kind in totals:
                 running += events[cursor].amount
@@ -300,31 +306,38 @@ def _journal_closes(tickets: list[dict[str, Any]], since: datetime | None, start
 def _realized_state(cfg: Config, moment: datetime, remote: bool, venue: Callable[[], Any] | None) -> dict[str, Any]:
     """The account's realized P&L for the goal card and the history page.
 
-    From the venue's income history when ``venue`` gives a broker that supports
+    From the account's venue income history kept in the journal (``tradeagent.income``,
+    the same source sizing and god mode use) when ``venue`` gives a broker that supports
     it (manual and partial closes included), else from the journal's closed tickets.
     """
-    from tradeagent.cli import INCOME_LOOKBACK
+    from tradeagent import income
+    from tradeagent.journal import Journal
 
     goal = cfg.goal
     since = goal.since_moment()
     start = goal.start_capital if goal.enabled else 0.0
-    events, broker_name, notice = None, None, None
-    query_since = since
+    found, broker_name, notice = None, None, None
     if remote and venue is not None:
         try:
             broker = venue()
-            fetch = getattr(broker, "realized_income", None) if broker is not None else None
-            if fetch is not None:
-                query_since = since if since is not None else moment - INCOME_LOOKBACK
-                events = fetch(query_since)
-                broker_name = broker.name if events is not None else None
+            if broker is not None:
+                journal = Journal(cfg.journal_path)
+                try:
+                    found = income.realized(broker, journal, since, moment)
+                finally:
+                    journal.close()
+                notice = found.notice
+                broker_name = broker.name if found.events is not None else None
         except Exception as exc:  # the venue is optional here: show the journal instead
-            events, broker_name = None, None
+            found, broker_name = None, None
             notice = f"Borsanın kâr/zarar geçmişi okunamadı ({exc}); ajanın günlüğündeki kapanışlar gösteriliyor."
     tickets = _account_tickets(cfg.journal_path, remote, broker_name)
-    if events is not None:
-        closes, points, totals = _venue_closes(events, tickets, start, query_since)
-        source, shown_since = "borsa", query_since
+    approx, other = False, {}
+    if found is not None and found.events is not None:
+        _, approx, other = income.summarize(found.events)
+        counted = [e for e in found.events if e.usdt is not None]
+        closes, points, totals = _venue_closes(counted, tickets, start, found.since)
+        source, shown_since = "borsa", found.since
     else:
         closes, points, totals = _journal_closes(tickets, since, start)
         source, shown_since = "günlük", since
@@ -333,6 +346,8 @@ def _realized_state(cfg: Config, moment: datetime, remote: bool, venue: Callable
         "since": shown_since.isoformat() if shown_since is not None else None,
         "net": totals["realized"] + totals["fees"] + totals["funding"],
         **totals,
+        "fees_approx": approx,
+        "other_fees": other,
         "closes": list(reversed(closes))[:MAX_CLOSES],
         "steps": _steps(start, goal.target if goal.enabled else None, closes, points),
         "notice": notice,
@@ -423,13 +438,14 @@ def build_state(
     cfg: Config, now: datetime | None = None, *, live: bool = False, venue: Callable[[], Any] | None = None
 ) -> dict[str, Any]:
     """Everything the page shows, from files on disk; plus the account's income history when
-    ``venue`` gives the live broker (the only exchange call, cached by the broker)."""
+    ``venue`` gives the live broker (the only exchange call, at most once a minute)."""
     moment = now if now is not None else datetime.now(UTC)
     remote = cfg.mode == "live" and live
     try:
         realized = _realized_state(cfg, moment, remote, venue)
     except Exception as exc:  # never break the page over the P&L summary
         realized = {"source": "günlük", "since": None, "net": None, "realized": None, "fees": None, "funding": None,
+                    "fees_approx": False, "other_fees": {},
                     "closes": [], "steps": None, "notice": f"Kâr/zarar özeti hesaplanamadı: {exc}"}
     journal = _journal_state(cfg.journal_path, live=remote, virtual=cfg.goal.enabled)
     for key in ("recent_tickets", "new_tickets"):

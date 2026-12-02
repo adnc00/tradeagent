@@ -1014,7 +1014,8 @@ function renderGod(s) {
   $("god-peak").textContent = g.on ? n2.format(g.peak) + " USDT" : "-";
   $("god-status").textContent = g.on ? (g.target_reached ? "Hedef aşıldı: kâr kilidi" : "Hedefe gidiyor") : (g.stopped_reason ? "Kapandı: " + g.stopped_reason : "Kapalı");
   $("god-rules").textContent = `Açıkken ajan onay beklemeden işlem açar. Her pozisyonda stop zorunlu; yalnızca ayrılan sermaye kullanılır. `
-    + `Hedefe kadar sermaye %${n2.format(100 - st.brake_pct)}'ine (%${n2.format(st.brake_pct)} kayıp) inerse her şeyi kapatıp durur. `
+    + `Ayrılan sermaye hesaptaki tüm işlemleri sayar (Binance'ta elle açtıklarınız dahil). `
+    + `Hedefe kadar sermaye %${n2.format(100 - st.brake_pct)}'ine (%${n2.format(st.brake_pct)} kayıp) inerse hesaptaki bütün pozisyonları kapatır ve durur. `
     + `Hedeften sonra taban hedefin %${n2.format(st.tolerance_pct)} altından başlar ve zirvenin %${n2.format(st.trail_pct)} altına kadar yükselir; tabana inerse kârı alıp durur.`
     + (st.stretch_target ? ` Üst hedef ${n2.format(st.stretch_target)} USDT.` : "");
 }
@@ -1043,6 +1044,7 @@ function godFlow() {
       ["İflas freni", `%${n2.format(st.brake_pct)} kayıpta her şeyi kapatıp durur (${goal.enabled ? n2.format(goal.start_capital * (1 - st.brake_pct / 100)) : "-"} USDT)`],
       ["Kâr kilidi", `hedeften sonra taban: hedef −%${n2.format(st.tolerance_pct)}, sonra zirve −%${n2.format(st.trail_pct)}; hiç inmez`],
       ["Üst hedef", st.stretch_target ? n2.format(st.stretch_target) + " USDT" : "yok"],
+      ["Kapsam", "hesaptaki tüm işlemler sayılır (elle açtıklarınız dahil); fren veya kilit hesaptaki bütün pozisyonları kapatır"],
       ["Hesap", s.account ? s.account.label : "-"],
     ],
     okText: "Kuralları anladım, god mode'u aç", okClass: real ? "danger" : "primary",
@@ -1170,9 +1172,14 @@ function renderRealized(s) {
   totals.textContent = "";
   const total = (label, value) => totals.append(el("span", {}, label + " ", el("b", { text: signedMoney(value) })));
   total("Kâr/zarar", rz.realized);
-  total("Komisyon", rz.fees);
+  total(rz.fees_approx ? "Komisyon (BNB kısmı yaklaşık)" : "Komisyon", rz.fees);
   total("Funding", rz.funding);
   total("Net", rz.net);
+  for (const [asset, amount] of Object.entries(rz.other_fees || {})) {
+    const sign = amount > 0 ? "+" : amount < 0 ? "−" : "";
+    totals.append(el("span", {}, `${asset} komisyonu ayrı (USDT'ye çevrilemedi) `,
+      el("b", { text: sign + nf(6).format(Math.abs(amount)) + " " + asset })));
+  }
 }
 
 function renderAwaiting(s) {
