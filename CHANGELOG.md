@@ -47,6 +47,13 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [
 - Fiyatı `tp1`'i zaten geçmiş (ama hedefe ulaşmamış) bir bilet gönderilmez ve nedeni yazılır. Önceden borsa `tp1` emrini reddediyor (-2021), bütün bilet geri alınıyordu; god mode her taramada yeniden deniyordu.
 - Kısmi kârdan sonra stop girişe çekilirken borsada iki stop varsa en iyisine bakılır; kullanıcının yükselttiği daha iyi stop artık iptal edilmez.
 - Grafikteki "Kısmi kâr" çizgisi: elle açılan (Yeni işlem) biletlerde de çizilir, onay penceresi kendi hesapladığı `tp1`'i grafiğe verir; gönderilmiş biletlerde borsaya konan (tick'e yuvarlanmış) `tp1` çizilir ve `tp1` dolunca kalkar.
+- Sunucudaki `tradeagent-watch` servisi gerçek para hesabında da çalışır: `--demo-auto` servisten çıkarıldı (bildirim modu; god mode açıksa yine onaysız gönderir). Önceden ajan başlamayı reddediyor, servis 15 sn'de bir sessizce yeniden deniyor, tarama, Telegram düğmeleri ve god mode freni hiç çalışmıyordu. Başlamayı reddetme (çıkış kodu 2) artık yeniden denenmez; servis `failed` görünür.
+- `update.sh` ve `Send-ToServer.ps1`, servisleri yeniden başlattıktan sonra çalıştıklarını kontrol eder; çalışmayan servisin son kayıt satırlarını yazar ve hata ile biter.
+- `Send-ToServer.ps1`, `config.yaml`'da `data_dir: data` satırı yoksa yüklemeyi reddeder (önceden geçiyordu ve servisler yazamadıkları bir klasör yüzünden başlayamıyordu).
+- `Send-ToServer.ps1` Telegram durumunu (`telegram_offset.json`, `telegram_buttons.json`) da yükler; sunucu bilgisayarın işlediği bir düğme basışını yeniden işlemez. Yüklenen veri sunucudaki durumu bütünüyle değiştirir: eski `god_mode.json` veya Telegram durumu yeni journal'ın yanında kalmaz.
+- Bilgisayara geri dönme adımları yalnızca journal'ı değil sunucudaki `data/` klasörünün tamamını alır; eski `god_mode.json` god mode'u eski hâliyle geri getirmez.
+- SSH parola girişini kapatma adımı Ubuntu bulut görüntülerinde de çalışır (`00-yalnizca-anahtar.conf`; `50-cloud-init.conf` önceden onu geçersiz kılıyordu) ve `sshd -T` ile doğrulanır.
+- `install.sh` güvenlik duvarında `ssh.socket`'in dinlediği portu ve o anki SSH bağlantısının portunu da açar; özel bir SSH portundaki bağlantı kopmaz.
 
 ## [0.11.0] - 2026-11-26
 

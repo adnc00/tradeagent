@@ -37,6 +37,22 @@ param(
 $ErrorActionPreference = "Stop"
 $project = Split-Path -Parent $PSScriptRoot
 $stage = "/root/tradeagent-upload"
+# Every state file the agent keeps in data\: journal, paper account, god mode, panel alerts and the Telegram
+# poller (last confirmed update and the buttons it may still remove). They travel together, never one by one.
+$stateFiles = @("journal.sqlite", "journal.sqlite-wal", "paper_state.json", "god_mode.json", "alerts.jsonl", "telegram_offset.json", "telegram_buttons.json")
+
+# The server keeps state in /opt/tradeagent/app/data (the only writable folder of the service). Without the
+# line the agent falls back to ~/trading-agent/data, which the service cannot write: it would never start.
+function Get-DataDirProblem([string]$ConfigPath) {
+    $line = Select-String -Path $ConfigPath -Pattern '^data_dir:\s*(\S+)' | Select-Object -First 1
+    if (-not $line) {
+        return "config.yaml içinde 'data_dir: data' satırı yok (config.example.yaml'daki gibi ekleyin). Sunucu yalnızca bu klasöre yazabilir; satır olmadan ajan sunucuda başlayamaz."
+    }
+    if ($line.Matches[0].Groups[1].Value.Trim("'", '"') -ne "data") {
+        return "config.yaml içinde 'data_dir: data' olmalı (sunucu yalnızca bu klasöre yazabilir)."
+    }
+    return $null
+}
 
 if ($Server -notmatch '^[A-Za-z0-9.-]+$') { throw "Geçersiz sunucu adresi: $Server (ör. 203.0.113.10)" }
 if ($User -notmatch '^[a-z_][a-z0-9_-]*$') { throw "Geçersiz kullanıcı adı: $User" }
@@ -49,11 +65,8 @@ $envFile = Join-Path $project ".env"
 foreach ($required in @($config, $envFile)) {
     if (-not (Test-Path $required)) { throw "Dosya bulunamadı: $required" }
 }
-# The server keeps state in /opt/tradeagent/app/data (the only writable folder of the service).
-$dataDir = Select-String -Path $config -Pattern '^\s*data_dir:\s*(\S+)' | Select-Object -First 1
-if ($dataDir -and $dataDir.Matches[0].Groups[1].Value.Trim("'", '"') -ne "data") {
-    throw "config.yaml içinde 'data_dir: data' olmalı (sunucu yalnızca bu klasöre yazabilir)."
-}
+$dataDirProblem = Get-DataDirProblem $config
+if ($dataDirProblem) { throw $dataDirProblem }
 
 # Two machines must never trade the same account at once.
 if (-not $Force) {
@@ -69,7 +82,7 @@ if (-not $Force) {
 $files = @($config, $envFile)
 $dataFiles = @()
 if (-not $NoData) {
-    foreach ($name in @("journal.sqlite", "journal.sqlite-wal", "paper_state.json", "god_mode.json", "alerts.jsonl")) {
+    foreach ($name in $stateFiles) {
         $path = Join-Path (Join-Path $project "data") $name
         if (Test-Path $path) { $dataFiles += $path }
     }
@@ -93,9 +106,12 @@ app=/opt/tradeagent/app
 install -d -m 700 -o tradeagent -g tradeagent "$app/data"
 install -m 600 -o tradeagent -g tradeagent "$up/config.yaml" "$app/config.yaml"
 install -m 600 -o tradeagent -g tradeagent "$up/.env" "$app/.env"
-if [ -f "$up/data/journal.sqlite" ]; then
-    # A stale write-ahead log from the old journal must never be replayed onto the new one.
-    rm -f "$app/data/journal.sqlite-wal" "$app/data/journal.sqlite-shm"
+if [ "${2:-}" = "data" ]; then
+    # The uploaded data replaces the server's state as a whole: no older god mode, Telegram offset or
+    # write-ahead log may survive next to the new journal.
+    for name in __STATE_FILES__ journal.sqlite-shm; do
+        rm -f "$app/data/$name"
+    done
 fi
 for file in "$up"/data/*; do
     [ -e "$file" ] || continue
@@ -105,13 +121,32 @@ chown -R tradeagent:tradeagent "$app/data"
 chmod 600 "$app/config.yaml" "$app/.env"
 rm -rf "$up"
 echo "Dosyalar yerlestirildi (sahibi tradeagent, izin 600)."
+# Both services must still be running a few seconds after a restart; otherwise show why (last log lines).
+services_ok() {
+    local unit state ok=0
+    for unit in tradeagent-watch tradeagent-panel; do
+        state="$(systemctl is-active "$unit" || true)"
+        if [ "$state" = "active" ]; then
+            echo "$unit: calisiyor"
+        else
+            ok=1
+            echo "UYARI: $unit calismiyor (durum: ${state:-bilinmiyor}). Son kayitlar:"
+            journalctl -u "$unit" -n 30 --no-pager || true
+        fi
+    done
+    return "$ok"
+}
 if [ "${1:-}" = "start" ]; then
     systemctl restart tradeagent-watch tradeagent-panel
-    sleep 5
+    sleep 10
     systemctl status --no-pager --lines=5 tradeagent-watch tradeagent-panel || true
+    if ! services_ok; then
+        exit 5
+    fi
 fi
 exit 0
 '@
+$apply = $apply.Replace("__STATE_FILES__", ($stateFiles -join " "))
 $applyFile = Join-Path ([IO.Path]::GetTempPath()) "tradeagent-apply.sh"
 [IO.File]::WriteAllText($applyFile, ($apply -replace "`r", ""), (New-Object System.Text.UTF8Encoding $false))
 
@@ -139,7 +174,10 @@ try {
 
     Write-Host "3/3 Sahiplik ve izinler düzeltiliyor$(if (-not $NoStart) { ', servisler başlatılıyor' }) ..."
     $mode = if ($NoStart) { "nostart" } else { "start" }
-    & $ssh.Source -p $SshPort @common $target "bash $stage/tradeagent-apply.sh $mode"
+    & $ssh.Source -p $SshPort @common $target "bash $stage/tradeagent-apply.sh $mode $(if ($dataFiles) { "data" } else { "nodata" })"
+    if ($LASTEXITCODE -eq 5) {
+        throw "Dosyalar yüklendi ama servis çalışmıyor; nedeni yukarıdaki son kayıtlarda (docs/SUNUCU.md, 18. adım). Düzeltip -NoData ile yeniden yükleyin."
+    }
     if ($LASTEXITCODE -ne 0) { throw "Sunucuda dosyalar yerleştirilemedi (çıkış kodu $LASTEXITCODE)." }
 } finally {
     Remove-Item -LiteralPath $applyFile -Force -ErrorAction SilentlyContinue

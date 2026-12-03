@@ -229,13 +229,35 @@ install_units() {
     systemctl restart tradeagent-backup.timer
 }
 
+# Every port SSH may be reached on: sshd's own config, the ssh.socket unit (Ubuntu 24.04 socket activation,
+# where a custom port can live outside sshd_config) and the port of this very session, so enabling the
+# firewall can never cut the connection that runs this script.
+ssh_ports() {
+    local out port
+    {
+        if out="$(sshd -T 2>/dev/null)"; then
+            awk '$1 == "port" {print $2}' <<<"$out"
+        fi
+        if out="$(systemctl show ssh.socket -p Listen --value 2>/dev/null)"; then
+            grep -oE '[0-9]+ \(Stream\)' <<<"$out" | awk '{print $1}' || true
+        fi
+        if [[ -n "${SSH_CONNECTION:-}" ]]; then
+            awk '{print $4}' <<<"$SSH_CONNECTION"
+        fi
+    } | while read -r port; do
+        if [[ "$port" =~ ^[0-9]+$ ]]; then echo "$port"; fi
+    done | sort -un
+}
+
 setup_firewall() {
     say "Güvenlik duvarı: yalnızca SSH (panel internete hiç açılmaz)"
     ufw default deny incoming
     ufw default allow outgoing
     ufw allow OpenSSH
-    local port
-    for port in $(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'); do
+    local port ports
+    ports="$(ssh_ports)"
+    [[ -n "$ports" ]] || die "SSH portu bulunamadı; bağlantı kopmasın diye güvenlik duvarı açılmadı."
+    for port in $ports; do
         ufw allow "$port/tcp" comment ssh
     done
     ufw --force enable
