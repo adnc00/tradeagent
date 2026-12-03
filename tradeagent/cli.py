@@ -1712,8 +1712,7 @@ def offer_ticket(
                 outcome.ticket,
                 equity=outcome.equity or 0.0,
                 headline="god mode: otomatik gönderildi" if god_on else "demo hesapta otomatik gönderildi",
-                action="
-".join(
+                action="\n".join(
                     [f"Hesap: {broker.name} ({broker.environment})", "Gönderilen emirler:", *_order_lines(outcome.orders),
                      f"Giriş {cfg.execution.entry_expiry_minutes} dk içinde dolmazsa ya da fiyat önce hedefe giderse emir iptal edilir.",
                      "Hepsini kapatmak için: tradeagent kill" + (" --live" if live else "")]
@@ -1723,8 +1722,7 @@ def offer_ticket(
         else:
             alert = notify.Alert(
                 f"DİKKAT {current.symbol} - otomatik emir sorunu ({outcome.status})",
-                "
-".join([*outcome.lines, *_order_lines(outcome.orders), f"Bilet: {current.id}"]),
+                "\n".join([*outcome.lines, *_order_lines(outcome.orders), f"Bilet: {current.id}"]),
             )
         _send(channels, alert)
         return
