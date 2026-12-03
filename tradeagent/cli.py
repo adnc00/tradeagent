@@ -34,6 +34,7 @@ import pandas as pd
 
 from tradeagent import exits, god, notify, panel, universe
 from tradeagent.explain import explain
+from tradeagent.income import account_realized
 from tradeagent.brokers.base import Broker, BrokerError, OrderResult, OrderStateUnknown
 from tradeagent.brokers.data import DERIVATIVE_EXCHANGES, MarketData, asset_class, market_type
 from tradeagent.brokers.paper import PaperBroker
@@ -297,49 +298,6 @@ def refresh(broker: Broker, journal: Journal) -> None:
         journal_paper_state(broker, journal)
     else:
         reconcile_live_tickets(broker, journal)
-
-
-# Without a goal start date the venue's income history is read this far back (Binance keeps ~3 months).
-INCOME_LOOKBACK = timedelta(days=90)
-
-
-@dataclass(frozen=True, slots=True)
-class RealizedSummary:
-    """Net realized result of an account: ``net`` = ``realized`` + ``fees`` + ``funding`` (signed).
-
-    ``source`` is ``borsa`` (the venue's income history: every trade on the
-    account, partial and manual closes included) or ``günlük`` (only the
-    agent's closed tickets in the journal, fees already in their P&L).
-    """
-
-    net: float
-    realized: float
-    fees: float
-    funding: float
-    source: str
-
-
-def account_realized(broker: Broker, journal: Journal, since: datetime | None) -> RealizedSummary:
-    """The account's realized P&L since ``since``: from the venue when it can tell, else the journal."""
-    fetch = getattr(broker, "realized_income", None)
-    events = None
-    if fetch is not None:
-        try:
-            events = fetch(since if since is not None else datetime.now(UTC) - INCOME_LOOKBACK)
-        except BrokerError as exc:
-            print(f"Uyarı: {exc} Ajanın günlüğündeki kapanışlar kullanılıyor.")
-            events = None
-    if events is None:
-        pnl = journal.realized_pnl(broker.name, since)
-        return RealizedSummary(net=pnl, realized=pnl, fees=0.0, funding=0.0, source="günlük")
-    totals = {"realized": 0.0, "fee": 0.0, "funding": 0.0}
-    for event in events:
-        if event.kind in totals:
-            totals[event.kind] += event.amount
-    return RealizedSummary(
-        net=sum(totals.values()), realized=totals["realized"], fees=totals["fee"], funding=totals["funding"],
-        source="borsa",
-    )
 
 
 def sizing_equity(broker: Broker, journal: Journal, goal, real_equity: float) -> tuple[float, str]:
@@ -1249,21 +1207,35 @@ _GOD_STOP_TR = {
 }
 
 
+def _god_reading(cfg: Config, broker: Broker, journal: Journal) -> tuple[float, str]:
+    """(allocated equity, where its realized part comes from: ``borsa`` or ``günlük``)."""
+    goal = cfg.goal
+    summary = account_realized(broker, journal, goal.since_moment())
+    unrealized = sum(float(p.unrealized_pnl or 0.0) for p in broker.get_positions())
+    return goal.start_capital + summary.net + unrealized, summary.source
+
+
 def god_equity(cfg: Config, broker: Broker, journal: Journal) -> float:
     """Allocated equity: start capital + the account's net realized P&L since the start + open positions' P&L."""
-    goal = cfg.goal
-    realized = account_realized(broker, journal, goal.since_moment()).net
-    unrealized = sum(float(p.unrealized_pnl or 0.0) for p in broker.get_positions())
-    return goal.start_capital + realized + unrealized
+    return _god_reading(cfg, broker, journal)[0]
 
 
 def god_check(cfg: Config, broker: Broker, journal: Journal, channels: list) -> str | None:
-    """Move the floor; at the floor (or the stretch target) close everything and switch god mode off."""
+    """Move the floor; at the floor (or the stretch target) close everything and switch god mode off.
+
+    Peak and floor only compare readings from one P&L source: when the source changes
+    (the venue history became readable, or the goal start left its reach) they are
+    started afresh from the new reading and nothing is decided on that wake.
+    """
     state = god.load(cfg)
     if not state.on or (state.account and state.account != broker.name):
         return None
-    equity = god_equity(cfg, broker, journal)
-    state = god.update(state, equity, cfg.god)
+    equity, source = _god_reading(cfg, broker, journal)
+    if state.source is not None and state.source != source:
+        god.save(cfg, god.rebase(state, equity, cfg.god, source))
+        print(f"God mode: kâr/zarar kaynağı değişti ({state.source} → {source}); zirve ve taban yeniden kuruldu.")
+        return None
+    state = replace(god.update(state, equity, cfg.god), source=source)
     decision = god.verdict(state, equity, cfg.god)
     if decision is None:
         god.save(cfg, state)

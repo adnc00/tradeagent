@@ -5,14 +5,16 @@ config value). While it is on, ``watch`` sends every ticket that passes the hard
 rules without waiting for approval, on demo and on real money. Three guards stay:
 
 * every position has its stop (the bracket always places it first);
-* only the allocated capital (``goal.start_capital`` plus its realized result) is
-  traded, never more than the account's real balance;
+* only the allocated capital (``goal.start_capital`` plus the realized result of
+  every trade on the account, manual ones included) is traded, never more than
+  the account's real balance;
 * a floor under the allocated equity (realized + open P&L):
   - before the target: the bankruptcy brake, ``start * (1 - brake_pct)``;
   - after the target: a profit lock, ``max(target * (1 - tolerance), peak * (1 - trail))``,
     which only ever rises.
-  Equity at or below the floor closes every position, cancels the orders and
-  switches god mode off; so does reaching the optional stretch target.
+  Equity at or below the floor closes every position on the account (manual
+  ones included), cancels the orders and switches god mode off; so does reaching
+  the optional stretch target.
 """
 
 import json
@@ -59,6 +61,8 @@ class GodState:
     since: str | None = None
     stopped_reason: str | None = None
     updated_at: str | None = None
+    # Where the realized part of the equity came from (``borsa`` / ``günlük``); peak and floor are on that basis.
+    source: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -79,6 +83,13 @@ def update(state: GodState, equity: float, settings: GodConfig) -> GodState:
         floor = state.start_capital * (1.0 - settings.brake_pct / 100.0)
     return replace(state, peak=peak, floor=floor, target_reached=reached,
                    updated_at=datetime.now(UTC).isoformat())
+
+
+def rebase(state: GodState, equity: float, settings: GodConfig, source: str) -> GodState:
+    """Peak, floor and target flag started afresh from ``equity`` after the P&L source changed:
+    readings from two sources are never compared, so the switch itself decides nothing."""
+    fresh = replace(state, peak=equity, floor=0.0, target_reached=False, source=source)
+    return update(fresh, equity, settings)
 
 
 def verdict(state: GodState, equity: float, settings: GodConfig) -> str | None:

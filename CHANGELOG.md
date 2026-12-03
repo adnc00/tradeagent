@@ -27,6 +27,17 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [
 - `tradeagent telegram-bot [--live]`: yalnızca düğmeleri dinler (ayrı servis veya deneme); `watch --no-telegram-bot` ile birlikte kullanılır. `.env`: `TELEGRAM_APPROVALS=false` düğmeleri kapatır.
 - `watch`, Telegram tanımlıysa düğmeleri kendisi dinler (`--once` hariç). Aynı bot iki yerde dinlenirse açık bir uyarı yazılır ve yeniden denenir.
 
+### Düzeltildi
+- Hesabın gerçekleşen kâr/zararı artık journal'da kalıcı tutulur (`income_events`): ilk okuma Binance'ın verdiği son 3 ayı alır, sonrakiler yalnız yeni satırları (kısa bir örtüşmeyle, tekrarlar atlanır). 3 aydan eski kapanışlar artık sermayeden düşmez; hedef başlangıcı boşken kayan "son 90 gün" penceresi yok.
+- Her hesap için tek kaynak: kayıt hedef başlangıcını kapsıyorsa o, kapsamıyorsa (başlangıç 3 aydan eski) ajanın günlüğü kullanılır ve nedeni yazılır. Borsa bir kez okunamazsa kaynak değişmez, son başarılı okumadaki kayıt kullanılır ve uyarı gösterilir.
+- God mode, kâr/zarar kaynağı değiştiğinde (ör. borsa ilk kez okunabildiğinde) o turda fren/kilit kararı vermez; zirve ve taban yeni kaynağa göre yeniden kurulur.
+- Borsa gelir geçmişi sayfalanırken aynı milisaniyeyi paylaşan satırlar (aynı dolumun K/Z'si ve komisyonu) atlanmıyor; sayfa sınırı aşılırsa eksik toplam yerine hata verilir.
+- Panel ve sanal hesap Binance'ı en fazla dakikada bir sorar (önceden her yenilemede, sınırsız büyüyen bir önbellekle).
+- BNB ile ödenen komisyonlar artık düşmüyor: o anki BNB/USDT fiyatıyla yaklaşık USDT'ye çevrilir; fiyat yoksa "BNB komisyonu ayrı" olarak gösterilir.
+- Geçmiş'teki her kapanışın net K/Z'si pozisyonun açılış komisyonunu da içerir; kazanç/kayıp sayısı bununla hesaplanır.
+- Telegram `/durum` hedef sermayesini panelle aynı kaynaktan (Binance gelir geçmişi) okur.
+- God mode kartı ve açma penceresi, ayrılan sermayenin hesaptaki tüm işlemleri (elle açılanlar dahil) saydığını ve frenin hesaptaki bütün pozisyonları kapattığını açıkça yazar.
+
 ## [0.11.0] - 2026-11-26
 
 ### Eklendi

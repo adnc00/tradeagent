@@ -99,8 +99,11 @@ class IncomeEvent:
     """One P&L line of the account's income history (manual trades on the venue included).
 
     ``kind`` is ``realized`` (closing P&L of a fill), ``fee`` (commission) or
-    ``funding``; ``amount`` is signed, in the settlement currency ``asset``.
-    ``symbol`` is the unified symbol (e.g. ``BTC/USDT:USDT``) when known.
+    ``funding``; ``amount`` is signed USDT. A commission paid in another ``asset``
+    (BNB) is converted at the price when it was read and flagged ``approx``; when no
+    price was available it stays in ``asset`` (``usdt`` is then ``None``).
+    ``symbol`` is the unified symbol (e.g. ``BTC/USDT:USDT``) when known;
+    ``tran_id`` is the venue's id of the line.
     """
 
     time: datetime
@@ -109,6 +112,13 @@ class IncomeEvent:
     amount: float
     trade_id: str | None
     asset: str
+    tran_id: str | None = None
+    approx: bool = False
+
+    @property
+    def usdt(self) -> float | None:
+        """The amount in USDT (exact or approximate), or ``None`` when it could not be converted."""
+        return self.amount if self.asset == "USDT" or self.approx else None
 
 
 class Broker(ABC):
