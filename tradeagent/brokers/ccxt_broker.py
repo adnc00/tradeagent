@@ -21,9 +21,14 @@ Bracket order of operations (verified against the installed ccxt 4.5.93):
    shrink the position, never open or flip one. (``closePosition`` legs are
    refused by Binance while no position exists, error -4509; reduce-only legs
    are accepted, verified on Demo Trading on 2026-11-25.)
+   A ticket with a trailing stop (``trail_pct``, the analog strategy) gets no ``tp1``;
+   instead a reduce-only ``TRAILING_STOP_MARKET`` leg for the whole quantity comes after
+   the take-profit (ccxt 4.5.93: ``create_order(..., 'market', ..., params={'trailingPercent':
+   callback %, 'trailingTriggerPrice': activation, 'reduceOnly': True})`` becomes Binance's
+   algo order with ``callbackRate`` and ``activatePrice``). The fixed stop stays in place.
 4. The limit entry.
 
-Every leg carries a deterministic client order id (``<ticket>-s/-t1/-t/-e``). A
+Every leg carries a deterministic client order id (``<ticket>-s/-t1/-t/-tr/-e``). A
 network error or timeout is resolved by looking the order up by that id;
 a state that still cannot be verified raises ``OrderStateUnknown`` and the
 protective legs are left in place. A definitive rejection cancels the legs
@@ -53,13 +58,13 @@ from tradeagent.brokers.base import (
     TicketResult,
 )
 from tradeagent.brokers.data import fetch_ccxt
-from tradeagent.exits import PartialPlan, PartialSettings, breakeven_price, partial_plan
+from tradeagent.exits import PartialPlan, PartialSettings, breakeven_price, partial_plan, trail_problem
 from tradeagent.models import OrderTicket, Side
 from tradeagent.risk import is_positive
 
 LIVE_CRYPTO_EXCHANGE = "binanceusdm"
-_LEG_SUFFIX = {"stop": "s", "take_profit": "t", "tp1": "t1", "entry": "e"}
-_CONDITIONAL_ROLES = ("stop", "take_profit", "tp1")
+_LEG_SUFFIX = {"stop": "s", "take_profit": "t", "tp1": "t1", "trail": "tr", "entry": "e"}
+_CONDITIONAL_ROLES = ("stop", "take_profit", "tp1", "trail")
 _OPEN_STATUSES = ("open", "new", "partially_filled")
 # Binance income types that are P&L; transfers, deposits and bonuses are not.
 _INCOME_KINDS = {"REALIZED_PNL": "realized", "COMMISSION": "fee", "FUNDING_FEE": "funding"}
@@ -86,6 +91,14 @@ def client_order_ids(ticket_id: str) -> dict[str, str]:
     return {role: f"{ticket_id}-{suffix}" for role, suffix in _LEG_SUFFIX.items()}
 
 
+def _leg_ids(ticket: OrderTicket) -> dict[str, str]:
+    """The legs a ticket can have on the venue: the trailing leg only on tickets with a trailing stop."""
+    ids = client_order_ids(ticket.id)
+    if ticket.trail_pct is None:
+        del ids["trail"]
+    return ids
+
+
 def _position_leverage(raw: dict[str, Any]) -> float | None:
     """Binance's position endpoint may omit leverage; notional / initial margin gives it."""
     if raw.get("leverage") is not None:
@@ -102,6 +115,8 @@ def _role_of(order: dict[str, Any]) -> str:
         if client_id.endswith(f"-{suffix}"):
             return role
     kind = str(order.get("type") or "").lower()
+    if "trailing" in kind:
+        return "trail"
     if order.get("stopLossPrice") is not None or "stop" in kind:
         return "stop"
     if order.get("takeProfitPrice") is not None or "take_profit" in kind:
@@ -500,6 +515,9 @@ class CcxtBroker(Broker):
         sign = ticket.side.sign
         if (ticket.entry - stop) * sign <= 0 or (take_profit - ticket.entry) * sign <= 0:
             raise BrokerError("Stop veya hedef yanlış tarafta; emir gönderilmedi.")
+        problem = trail_problem(ticket)
+        if problem is not None:
+            raise BrokerError(f"{problem} Emir gönderilmedi.")
         if not float(ticket.leverage).is_integer():
             raise BrokerError(f"Kaldıraç tam sayı olmalı (bilet {ticket.leverage}x); emir gönderilmedi.")
         self._market(symbol)
@@ -542,6 +560,15 @@ class CcxtBroker(Broker):
         prices = {"stop": stop, "take_profit": take_profit, "entry": ticket.entry}
         if plan is not None:
             quantities["tp1"], prices["tp1"] = plan.qty1, plan.tp1_price
+        trailing = ticket.trail_pct is not None
+        callback = 0.0
+        if trailing:
+            # rounded to the tick toward the entry, like a target; the callback to Binance's 0.1 % step
+            _, _, (activation,) = self.normalize_prices(
+                symbol, ticket.side, ticket.entry, stop, [float(ticket.trail_activation or 0.0)]
+            )
+            quantities["trail"], prices["trail"] = qty, activation
+            callback = round(float(ticket.trail_pct), 1)
 
         def exit_leg(role: str, key: str) -> tuple[str, Callable[[], dict[str, Any]]]:
             return role, lambda: exchange.create_order(
@@ -553,6 +580,14 @@ class CcxtBroker(Broker):
             exit_leg("stop", "stopLossPrice"),
             *([exit_leg("tp1", "takeProfitPrice")] if plan is not None else []),
             exit_leg("take_profit", "takeProfitPrice"),
+            *([(
+                "trail",
+                lambda: exchange.create_order(
+                    symbol, "market", exit_side, quantities["trail"], None,
+                    {"trailingPercent": callback, "trailingTriggerPrice": prices["trail"], "reduceOnly": True,
+                     "clientOrderId": ids["trail"]},
+                ),
+            )] if trailing else []),
             (
                 "entry",
                 lambda: exchange.create_order(
@@ -577,7 +612,10 @@ class CcxtBroker(Broker):
                 for role, raw in placed:
                     self._cancel_leg(symbol, role, raw)
             raise
-        types = {"stop": "stop_market", "tp1": "take_profit_market", "take_profit": "take_profit_market", "entry": "limit"}
+        types = {
+            "stop": "stop_market", "tp1": "take_profit_market", "take_profit": "take_profit_market",
+            "trail": "trailing_stop_market", "entry": "limit",
+        }
         by_role = dict(placed)
         return [
             OrderResult(
@@ -591,7 +629,7 @@ class CcxtBroker(Broker):
                 status=str(by_role[role].get("status") or "open"),
                 note="reduce-only" if role != "entry" else "",
             )
-            for role in ("entry", "stop", "tp1", "take_profit")
+            for role in ("entry", "stop", "tp1", "take_profit", "trail")
             if role in by_role
         ]
 
@@ -600,7 +638,7 @@ class CcxtBroker(Broker):
         leftover legs are cancelled and ``closed`` is returned."""
         if any(p.symbol == ticket.symbol for p in self.get_positions()):
             return "open"
-        ids = client_order_ids(ticket.id)
+        ids = _leg_ids(ticket)
         legs = {role: self._lookup(ticket.symbol, cid, role in _CONDITIONAL_ROLES) for role, cid in ids.items()}
 
         def working(role: str) -> bool:
@@ -663,6 +701,8 @@ class CcxtBroker(Broker):
             distance, name = min(candidates)
             if distance <= judged * 0.01:
                 reason = name
+        if ticket.trail_pct is not None and self._leg_filled(ticket, "trail"):
+            reason = "trail"
         closed_at = datetime.fromtimestamp(last_exit["timestamp"] / 1000.0, UTC)
         return TicketResult("closed", pnl=pnl - fees, exit_price=exit_price, exit_reason=reason, closed_at=closed_at)
 
@@ -744,20 +784,27 @@ class CcxtBroker(Broker):
             return None
 
     def _tp1_filled(self, ticket: OrderTicket) -> bool:
+        return self._leg_filled(ticket, "tp1")
+
+    def _leg_filled(self, ticket: OrderTicket, role: str) -> bool:
         try:
-            return self.partial_fill(ticket) is not None
+            return self._filled(ticket, role) is not None
         except BrokerError:  # bookkeeping only: without the leg the plain reason is used
             return False
 
     def partial_fill(self, ticket: OrderTicket) -> tuple[float, float] | None:
         """(quantity, average price) of the ticket's ``tp1`` leg once it has triggered and filled;
         ``None`` while it is working, was cancelled or never existed. Raises ``OrderStateUnknown``
-        when the venue cannot be asked.
+        when the venue cannot be asked."""
+        return self._filled(ticket, "tp1")
+
+    def _filled(self, ticket: OrderTicket, role: str) -> tuple[float, float] | None:
+        """(quantity, average price) of a triggered reduce-only leg (``tp1`` or ``trail``).
 
         A triggered leg can execute nothing (no position yet, already reduced, a reduce-only
         reject): only the executed quantity counts. When the venue states none, the leg counts
         only if the position has shrunk by its amount."""
-        raw = self._lookup(ticket.symbol, client_order_ids(ticket.id)["tp1"], True)
+        raw = self._lookup(ticket.symbol, client_order_ids(ticket.id)[role], True)
         if raw is None:
             return None
         status = str(raw.get("status") or "").lower()

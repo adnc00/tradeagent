@@ -14,6 +14,11 @@ Fill model (deliberately conservative):
   ``qty1`` when price touches it, then the stop moves to break-even if enabled;
   the rest exits at the (moved) stop or the target. The moved stop is first
   checked on the next candle (the order inside the ``tp1`` candle is unknown).
+* Trailing stop (``trail_pct``, analog tickets, no ``tp1``): once a candle reaches
+  ``trail_activation`` its extreme becomes the peak; from the next candle on, a move
+  of ``trail_pct`` % back from the peak closes the whole position (at the level, or
+  at the open when price gapped through it). Per candle the stop is checked first,
+  then the trailing level, then the target; the peak then moves with that candle.
 * A pending entry is cancelled when a candle reaches ``tp1`` (or the target
   without a staged plan) before the entry was touched, like ``expire_entries``
   does on the venue, where a ``tp1`` leg touched first is used up.
@@ -37,7 +42,7 @@ from typing import Any, Protocol
 import pandas as pd
 
 from tradeagent.brokers.base import Balance, Broker, BrokerError, Fill, OrderResult, Position
-from tradeagent.exits import PartialPlan, PartialSettings, partial_plan
+from tradeagent.exits import PartialPlan, PartialSettings, partial_plan, trail_problem
 from tradeagent.models import Candle, OrderTicket, Side
 from tradeagent.risk import is_positive, ticket_risk_amount
 
@@ -137,6 +142,10 @@ class PaperBracket:
     closed_qty: float = 0.0
     partial_pnl: float = 0.0
     partial_at: datetime | None = None
+    # Trailing stop: ``trail_peak`` is the best price since activation (None: not active yet).
+    trail_pct: float | None = None
+    trail_activation: float | None = None
+    trail_peak: float | None = None
 
     @property
     def open_qty(self) -> float:
@@ -325,9 +334,10 @@ class PaperBroker(Broker):
 
     @staticmethod
     def _exit_roles(bracket: PaperBracket) -> list[str]:
-        """Exit legs still working: tp1 only until it filled."""
+        """Exit legs still working: tp1 only until it filled; the trailing stop when the ticket has one."""
         tp1 = ["tp1"] if bracket.tp1 is not None and bracket.partial_at is None else []
-        return ["stop", *tp1, "take_profit"]
+        trail = ["trail"] if bracket.trail_pct is not None else []
+        return ["stop", *tp1, "take_profit", *trail]
 
     @staticmethod
     def _order(bracket: PaperBracket, role: str, status: str) -> OrderResult:
@@ -345,6 +355,11 @@ class PaperBroker(Broker):
             return OrderResult(
                 f"{bracket.id}-tp1", bracket.symbol, bracket.side.exit_action, "tp1", "limit",
                 bracket.qty1, bracket.tp1, status,
+            )
+        if role == "trail":
+            return OrderResult(
+                f"{bracket.id}-trail", bracket.symbol, bracket.side.exit_action, "trail", "trailing_stop_market",
+                bracket.open_qty, bracket.trail_activation, status, f"%{bracket.trail_pct:g} geri çekilmede",
             )
         return OrderResult(
             f"{bracket.id}-tp", bracket.symbol, bracket.side.exit_action, "take_profit", "limit",
@@ -376,6 +391,9 @@ class PaperBroker(Broker):
             raise BrokerError("Hedef yanlış tarafta; bracket kurulmadı (paper).")
         if ticket.side is Side.SHORT and ticket.market == "spot":
             raise BrokerError("Spot piyasada short açılamaz (paper, spot olarak yapılandırılmış).")
+        problem = trail_problem(ticket)
+        if problem is not None:
+            raise BrokerError(f"{problem} (paper)")
         bracket = PaperBracket(
             id=f"p-{uuid.uuid4().hex[:8]}",
             ticket_id=ticket.id,
@@ -390,6 +408,8 @@ class PaperBroker(Broker):
             fee_rate=float(ticket.fee_rate),
             risk_amount=ticket_risk_amount(ticket),
             created_at=self._clock(),
+            trail_pct=ticket.trail_pct,
+            trail_activation=ticket.trail_activation,
         )
         plan = self.partial_plan(ticket)
         if plan is not None:
@@ -559,13 +579,34 @@ class PaperBroker(Broker):
                 price = min(b.stop, candle.open) if long else max(b.stop, candle.open)
                 fills.append(self._exit(b, price, "stop", candle.ts))
                 continue
+            if b.trail_pct is not None and b.trail_peak is not None:
+                level = b.trail_peak * (1.0 - b.side.sign * b.trail_pct / 100.0)
+                if candle.low <= level if long else candle.high >= level:
+                    price = min(level, candle.open) if long else max(level, candle.open)
+                    fills.append(self._exit(b, price, "trail", candle.ts))
+                    continue
             if tp1_hit:
                 price = max(b.tp1, candle.open) if long else min(b.tp1, candle.open)
                 fills.append(self._partial(b, price, candle.ts))
             if target_hit:
                 price = max(b.take_profit, candle.open) if long else min(b.take_profit, candle.open)
                 fills.append(self._exit(b, price, "take_profit", candle.ts))
+                continue
+            self._move_trail(b, candle)
         return fills
+
+    @staticmethod
+    def _move_trail(bracket: PaperBracket, candle: Candle) -> None:
+        """Activate the trailing stop or move its peak with this candle (used from the next candle on)."""
+        if bracket.trail_pct is None or bracket.trail_activation is None:
+            return
+        long = bracket.side is Side.LONG
+        best = candle.high if long else candle.low
+        if bracket.trail_peak is None:
+            if (best >= bracket.trail_activation) if long else (best <= bracket.trail_activation):
+                bracket.trail_peak = best
+        else:
+            bracket.trail_peak = max(bracket.trail_peak, best) if long else min(bracket.trail_peak, best)
 
     def _partial(self, bracket: PaperBracket, price: float, ts: datetime) -> Fill:
         """tp1 closes ``qty1``; its share of the entry fee is booked with it. Then the stop moves."""
@@ -630,7 +671,7 @@ class PaperBroker(Broker):
         bracket.closed_qty += qty
         bracket.closed_at, bracket.pnl = ts, total
         bracket.r = total / bracket.risk_amount if bracket.risk_amount > 0 else None
-        order_suffix = {"stop": "stop", "take_profit": "tp", "close": "close"}[reason]
+        order_suffix = {"stop": "stop", "take_profit": "tp", "close": "close", "trail": "trail"}[reason]
         fill = Fill(
             id=f"{bracket.id}-exit",
             order_id=f"{bracket.id}-{order_suffix}",

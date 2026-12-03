@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 # Venue kinds a ticket can be routed to:
 #   spot    - cash market (crypto spot, BIST): no short selling, no leverage, no liquidation
@@ -132,6 +133,11 @@ class OrderTicket:
     ``targets[0]`` is the take-profit that is actually placed; further targets
     are informational. ``risk_pct`` is the intended risk used for sizing;
     the effective risk is always recomputed from qty/entry/stop/fees.
+
+    ``trail_pct`` / ``trail_activation``: an extra reduce-only trailing stop that follows
+    price by ``trail_pct`` percent once ``trail_activation`` is reached (analog tickets;
+    such tickets use no staged take-profit). ``analog`` is the look-alike summary
+    (``tradeagent.analog``) stored with the ticket.
     """
 
     id: str
@@ -150,6 +156,9 @@ class OrderTicket:
     reason: str = ""
     created_at: datetime | None = None
     status: str = "new"
+    trail_pct: float | None = None
+    trail_activation: float | None = None
+    analog: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         self.side = Side(self.side)

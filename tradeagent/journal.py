@@ -158,10 +158,15 @@ CREATE TABLE IF NOT EXISTS income_sync (
 
 _EXIT_REASON_TR = {
     "stop": "stop", "take_profit": "take-profit", "close": "piyasa kapanışı", "entry": "giriş",
-    "tp1": "kısmi kâr (kademeli)",
+    "tp1": "kısmi kâr (kademeli)", "trail": "iz süren stop",
 }
 # Columns added after the first release: (table, column, type). Old journals get them on open.
-_ADDED_COLUMNS = (("tickets", "partial_at", "TEXT"),)
+_ADDED_COLUMNS = (
+    ("tickets", "partial_at", "TEXT"),
+    ("tickets", "trail_pct", "REAL"),
+    ("tickets", "trail_activation", "REAL"),
+    ("tickets", "analog", "TEXT"),
+)
 
 
 def _iso(moment: datetime) -> str:
@@ -316,6 +321,12 @@ class Journal:
             if setup.ticket is not None:
                 self._write_ticket(setup.ticket, only_if_new=True, keep_user_edits=True)
 
+    def save_ticket(self, ticket: OrderTicket) -> None:
+        """Insert a strategy's ticket; an existing ticket with the same id is left as it is."""
+        with self._conn:
+            if self._conn.execute("SELECT 1 FROM tickets WHERE id = ?", (ticket.id,)).fetchone() is None:
+                self._write_ticket(ticket, only_if_new=True)
+
     def save_user_ticket(self, ticket: OrderTicket) -> None:
         """Insert a hand-made ticket or store the user's edit of a ``new`` one."""
         with self._conn:
@@ -337,13 +348,14 @@ class Journal:
         self._conn.execute(
             f"""
             INSERT INTO tickets (id, setup_id, created_at, symbol, timeframe, side, market, entry, stop, targets,
-                qty, leverage, risk_pct, fee_rate, risk_amount, rr, status, reason)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                qty, leverage, risk_pct, fee_rate, risk_amount, rr, status, reason, trail_pct, trail_activation, analog)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 entry = excluded.entry, stop = excluded.stop, targets = excluded.targets, qty = excluded.qty,
                 leverage = excluded.leverage, risk_pct = excluded.risk_pct, fee_rate = excluded.fee_rate,
                 market = excluded.market, risk_amount = excluded.risk_amount, rr = excluded.rr,
-                reason = excluded.reason, created_at = excluded.created_at
+                reason = excluded.reason, created_at = excluded.created_at, trail_pct = excluded.trail_pct,
+                trail_activation = excluded.trail_activation, analog = COALESCE(excluded.analog, tickets.analog)
             {guard}
             """,
             (
@@ -365,6 +377,9 @@ class Journal:
                 ratio,
                 ticket.status,
                 ticket.reason,
+                ticket.trail_pct,
+                ticket.trail_activation,
+                json.dumps(ticket.analog, ensure_ascii=False) if ticket.analog is not None else None,
             ),
         )
 
@@ -422,6 +437,9 @@ class Journal:
             reason=row["reason"] or "",
             created_at=_parse(row["created_at"]),
             status=row["status"],
+            trail_pct=row["trail_pct"],
+            trail_activation=row["trail_activation"],
+            analog=json.loads(row["analog"]) if row["analog"] else None,
         )
 
     def ticket_row(self, ticket_id: str) -> dict[str, Any] | None:
@@ -638,6 +656,16 @@ class Journal:
             (broker, *OPEN_STATUSES),
         )
         return [self._ticket_from_row(r) for r in rows]
+
+    def active_tickets(self, new_since: datetime) -> list[dict[str, Any]]:
+        """Tickets that occupy their symbol: open ones on any broker, and ``new`` ones created at or
+        after ``new_since`` (older unsent tickets are stale)."""
+        rows = self._conn.execute(
+            f"SELECT * FROM tickets WHERE status IN ({', '.join('?' * len(OPEN_STATUSES))}) "
+            "OR (status = 'new' AND created_at >= ?)",
+            (*OPEN_STATUSES, _iso(new_since)),
+        )
+        return [dict(r) for r in rows]
 
     def symbols_in_flight(self) -> set[str]:
         """Symbols of tickets being sent, just sent or of unknown state (any broker, any process)."""

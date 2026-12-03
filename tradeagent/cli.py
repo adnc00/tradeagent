@@ -21,24 +21,27 @@ Safety rules enforced here:
 """
 
 import argparse
+import hashlib
 import json
 import math
 import sys
 import threading
 import time
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 
-from tradeagent import exits, god, notify, panel, universe
+from tradeagent import analog, exits, god, notify, panel, universe
 from tradeagent.explain import explain
 from tradeagent.income import account_realized
 from tradeagent.brokers.base import Broker, BrokerError, OrderResult, OrderStateUnknown
 from tradeagent.brokers.data import DERIVATIVE_EXCHANGES, MarketData, asset_class, market_type
 from tradeagent.brokers.paper import PaperBroker
 from tradeagent.config import DEFAULT_ENV_PATH, Config, ConfigError, env_is_set, load_config, load_dotenv
+from tradeagent.history import TIMEFRAME_MS, HistoryStore, fetch_history
 from tradeagent.journal import Journal, JournalError
 from tradeagent.models import AccountState, OpenRisk, OrderTicket, Setup
 from tradeagent.notify import DISCLAIMER, ISTANBUL, money, num, quote_currency
@@ -231,6 +234,7 @@ def reconcile_live_tickets(broker: Broker, journal: Journal) -> None:
 _EXIT_TR = {
     "stop": "stop", "take_profit": "take-profit", "close": "piyasa/elle kapanış",
     "partial": "kademeli kâr: bir kısmı erken kârla, kalanı girişteki stopla",
+    "trail": "iz süren stop: kârın bir kısmı korunarak kapandı",
 }
 
 
@@ -349,7 +353,23 @@ def resize_for_account(ticket: OrderTicket, equity: float, broker: Broker, limit
     sized = replace(ticket, qty=broker.normalize_qty(ticket.symbol, floor_to_step(qty, lot_step(ticket.symbol))))
     if limits is not None and sized.market == "futures":
         sized = replace(sized, leverage=auto_leverage(sized.qty, sized.entry, equity, sized.leverage, limits))
+    if is_analog(sized):
+        capped = fit_margin(sized.qty, sized.entry, sized.leverage, equity, sized.symbol)
+        if capped != sized.qty:
+            sized = replace(sized, qty=broker.normalize_qty(sized.symbol, capped))
     return sized
+
+
+def is_analog(ticket: OrderTicket) -> bool:
+    return ticket.setup_id.startswith("analog:")
+
+
+def fit_margin(qty: float, entry: float, leverage: float, equity: float, symbol: str) -> float:
+    """Analog stops are tight by design: when the full-risk size needs more margin than the account has,
+    the largest size the margin carries (the risk then stays below ``risk_pct``, never above it)."""
+    if qty <= 0 or entry <= 0 or leverage <= 0 or qty * entry / leverage <= equity:
+        return qty
+    return floor_to_step(equity * leverage / entry, lot_step(symbol))
 
 
 def current_price(broker: Broker, cfg: Config, symbol: str) -> float | None:
@@ -580,6 +600,196 @@ def closed_candles(df: pd.DataFrame, timeframe: str, now: datetime) -> pd.DataFr
     return df
 
 
+# --- analog search: confirmation of ICT tickets and the analog strategy ------------------------------------------
+
+
+def open_history(cfg: Config) -> HistoryStore | None:
+    """The local history file, or ``None`` when the analog search is off or nothing was downloaded yet."""
+    if not cfg.analog.enabled or not cfg.history_path.exists():
+        return None
+    try:
+        return HistoryStore(cfg.history_path)
+    except Exception as exc:  # the analog search is optional; scanning goes on without it
+        print(f"Uyarı: geçmiş veri dosyası açılamadı ({exc}); benzer mum taraması atlandı.")
+        return None
+
+
+def history_frame(
+    store: HistoryStore, cfg: Config, symbol: str, timeframe: str, recent: pd.DataFrame | None = None
+) -> pd.DataFrame:
+    """Stored closed candles plus the newer closed candles of ``recent`` (e.g. the ones just scanned)."""
+    frame = store.load(cfg.crypto.exchange, symbol, timeframe, cfg.analog.history_bars)
+    if recent is not None and not recent.empty and not frame.empty:
+        newer = recent.loc[recent.index > frame.index[-1], list(frame.columns)]
+        if not newer.empty:
+            frame = pd.concat([frame, newer.astype(float)])
+    return frame
+
+
+def confirm_with_history(setup: Setup, recent: pd.DataFrame, timeframe: str, cfg: Config, store) -> None:
+    """Attach the look-alike summary to an ICT setup's ticket; with ``analog.filter_ict`` a ticket whose
+    look-alikes are clearly against it is turned into a rejection. No history: never filtered."""
+    ticket = setup.ticket
+    if ticket is None or not cfg.analog.enabled:
+        return
+    summary = analog.no_data_summary(timeframe)
+    try:
+        stored = store is not None and store.count(cfg.crypto.exchange, ticket.symbol, timeframe) > 0
+        if stored and ticket.stop is not None and ticket.take_profit is not None:
+            summary = analog.ict_summary(
+                history_frame(store, cfg, ticket.symbol, timeframe, recent), ticket.side, ticket.entry, ticket.stop,
+                ticket.take_profit, ks=cfg.analog.ks, params=cfg.analog.params(), timeframe=timeframe,
+            )
+    except Exception as exc:  # the confirmation is optional: a failure never blocks the ICT ticket
+        print(f"Uyarı: {ticket.symbol} {timeframe} benzer mum taraması yapılamadı ({exc}); bilet filtrelenmedi.")
+        summary = {"status": "error", "kind": "ict", "timeframe": timeframe, "verdict": "info",
+                   "reason": "benzer mum taraması yapılamadı"}
+    ticket.analog = summary
+    if cfg.analog.filter_ict and summary.get("verdict") == "reject":
+        setup.reasons = [str(summary.get("reason") or analog.reject_reason(summary))]
+        setup.ticket = None
+
+
+def load_analog_state(cfg: Config) -> dict[str, int]:
+    """Last evaluated candle (open time, ms) per ``exchange|symbol|timeframe``."""
+    try:
+        data = json.loads(cfg.analog_state_path.read_text(encoding="utf-8"))
+        return {str(k): int(v) for k, v in data.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def save_analog_state(cfg: Config, state: dict[str, int]) -> None:
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    temporary = cfg.analog_state_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+    temporary.replace(cfg.analog_state_path)
+
+
+def _history_client(cfg: Config):
+    """The public ccxt client for incremental history updates (``None`` when the data source has none)."""
+    getter = getattr(MarketData(cfg.crypto.exchange), "ccxt_client", None)
+    if getter is None:
+        return None
+    try:
+        return getter()
+    except Exception as exc:  # updates are best effort; stored candles are still usable if fresh
+        print(f"Uyarı: geçmiş veri istemcisi açılamadı ({exc}).")
+        return None
+
+
+def analog_reason(signal: analog.AnalogSignal) -> str:
+    """Plain Turkish one-liner stored as the ticket's reason."""
+    stats = signal.stats
+    long = signal.side.value == "long"
+    return (
+        f"Benzer mum: {signal.timeframe} grafikte son {signal.k} mumun şekli geçmişte {stats.count} kez bulundu; "
+        f"benzerlerin {analog.percent_of(stats.share * 100)} sonraki {signal.horizon} mumda "
+        f"{'yükseldi' if long else 'düştü'}, {analog.percent_of(stats.hit_rate * 100)} stoptan önce hedefe ulaştı "
+        f"(beklenti {stats.expectancy_r:+.2f}R). Geçmiş benzerlik bir olasılıktır, garanti değildir."
+    )
+
+
+def _analog_ticket(signal: analog.AnalogSignal, cfg: Config, state: AccountState, now: datetime) -> OrderTicket:
+    key = f"{signal.symbol}|{signal.timeframe}|{signal.k}|{signal.side.value}|{signal.close_time}"
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
+    market = market_type(signal.symbol, cfg.crypto.exchange)
+    try:
+        qty = floor_to_step(
+            position_size(state.equity, cfg.risk.risk_pct, signal.entry, signal.stop, cfg.fee_rate), lot_step(signal.symbol)
+        )
+    except ValueError:
+        qty = 0.0
+    leverage = auto_leverage(qty, signal.entry, state.equity, cfg.scanner.leverage, cfg.risk) if market == "futures" else 1.0
+    qty = fit_margin(qty, signal.entry, leverage, state.equity, signal.symbol)
+    return OrderTicket(
+        id=f"t-a{digest}", setup_id=f"analog:{signal.timeframe}:k{signal.k}:{digest}", symbol=signal.symbol,
+        side=signal.side, entry=signal.entry, stop=signal.stop, targets=[signal.target], qty=qty, leverage=leverage,
+        risk_pct=cfg.risk.risk_pct, fee_rate=cfg.fee_rate, market=market, timeframe=signal.timeframe,
+        reason=analog_reason(signal), created_at=now, trail_pct=signal.trail_pct,
+        trail_activation=signal.trail_activation, analog=signal.summary(),
+    )
+
+
+def analog_strategy(symbols: list[str], cfg: Config, journal: Journal, busy: set[str]) -> list[OrderTicket]:
+    """One run of the analog strategy: evaluate each (symbol, timeframe) with stored history once per newly
+    closed candle and journal a ``new`` ticket for the best signals that pass the risk engine. At most one
+    ticket per symbol (``busy`` and the journal's working tickets are skipped) and none while
+    ``analog.max_open_positions`` tickets are open."""
+    settings = cfg.analog
+    store = open_history(cfg)
+    if store is None:
+        return []
+    exchange = cfg.crypto.exchange
+    now = datetime.now(UTC)
+    now_ms = int(now.timestamp() * 1000)
+    try:
+        candidates = [s for s in symbols if store.has_any(exchange, s)][: settings.max_symbols]
+        if not candidates:
+            return []
+        client = _history_client(cfg)
+        seen = load_analog_state(cfg)
+        frames: dict[str, dict[str, pd.DataFrame]] = {}
+        evaluated: dict[str, int] = {}
+        for symbol in candidates:
+            for timeframe in settings.timeframes:
+                if store.count(exchange, symbol, timeframe) == 0:
+                    continue
+                if client is not None:
+                    try:
+                        fetch_history(client, store, symbol, timeframe, settings.history_bars, exchange=exchange,
+                                      backfill=False)
+                    except Exception as exc:  # stored candles may still be fresh enough
+                        print(f"Uyarı: {symbol} {timeframe} geçmişi güncellenemedi ({exc}).")
+                frame = store.load(exchange, symbol, timeframe, settings.history_bars)
+                step = TIMEFRAME_MS[timeframe]
+                last = int(frame.index[-1].timestamp() * 1000)
+                if last < (now_ms // step) * step - 2 * step:
+                    print(f"  [benzer] {symbol} {timeframe}: geçmiş güncel değil (son mum "
+                          f"{frame.index[-1]:%d.%m %H:%M} UTC); değerlendirilmedi.")
+                    continue
+                key = f"{exchange}|{symbol}|{timeframe}"
+                if seen.get(key) == last:
+                    continue
+                frames.setdefault(symbol, {})[timeframe] = frame
+                evaluated[key] = last
+        if not frames:
+            return []
+        signals = analog.multi_scan(
+            frames, ks=settings.ks, timeframes=settings.timeframes, params=settings.params(), trail=settings.trail
+        )
+        seen.update(evaluated)
+        save_analog_state(cfg, seen)
+    finally:
+        store.close()
+    if not signals:
+        print(f"  [benzer] {len(frames)} sembolde yeni kapanan mum değerlendirildi; sinyal yok.")
+        return []
+    working = journal.active_tickets(now - timedelta(minutes=cfg.execution.ticket_max_age_minutes))
+    taken = set(busy) | {row["symbol"] for row in working}
+    open_count = sum(1 for row in working if row["status"] != "new")
+    state = account_state(paper_broker(cfg), journal)
+    created: list[OrderTicket] = []
+    for signal in signals:
+        if open_count + len(created) >= settings.max_open_positions:
+            print(f"  [benzer] açık bilet sınırı ({settings.max_open_positions}) dolu; yeni benzer bileti yok.")
+            break
+        if signal.symbol in taken:
+            print(f"  [benzer] {signal.symbol}: bu sembolde çalışan bir bilet var; yeni bilet yok.")
+            continue
+        ticket = _analog_ticket(signal, cfg, state, now)
+        violations = check_ticket(ticket, state, cfg.risk)
+        if violations:
+            print(f"  [benzer] {signal.symbol} {signal.timeframe}: bilet yok - " + " | ".join(v.message for v in violations))
+            continue
+        journal.save_ticket(ticket)
+        print(f"  [benzer] {signal.symbol} {signal.timeframe} {signal.side.value.upper()} -> BİLET {ticket.id} "
+              f"(son {signal.k} mum, {signal.stats.count} benzer, beklenti {signal.expectancy:+.2f}R)")
+        created.append(ticket)
+        taken.add(signal.symbol)
+    return created
+
+
 # --- commands --------------------------------------------------------------------------------------------------
 
 
@@ -595,48 +805,55 @@ def run_scan(
     broker = paper_broker(cfg)
     state = account_state(broker, journal)
     evaluated: list[Setup] = []
-    for symbol in symbols:
-        try:
-            htf_df = data.get_ohlcv(symbol, htf, limit)
-        except Exception as exc:  # one symbol's data outage must not stop the scan
-            print(f"{symbol}: veri alınamadı ({exc})")
-            continue
-        for frame in frames:
+    store = open_history(cfg)
+    try:
+        for symbol in symbols:
             try:
-                ltf = data.get_ohlcv(symbol, frame, limit)
-            except Exception as exc:
-                print(f"{symbol} {frame}: veri alınamadı ({exc})")
+                htf_df = data.get_ohlcv(symbol, htf, limit)
+            except Exception as exc:  # one symbol's data outage must not stop the scan
+                print(f"{symbol}: veri alınamadı ({exc})")
                 continue
-            now = datetime.now(UTC)
-            try:
-                setups = scan_symbol(
-                    symbol,
-                    closed_candles(ltf, frame, now),
-                    htf_df,
-                    timeframe=frame,
-                    account=state,
-                    limits=cfg.risk,
-                    params=cfg.scanner,
-                    fee_rate=cfg.fee_rate,
-                    market=market_type(symbol, cfg.crypto.exchange),
-                    now=now,
-                )
-            except ValueError as exc:
-                print(f"{symbol} {frame}: veri reddedildi ({exc})")
-                continue
-            if not setups:
-                if not quiet:
-                    print(f"{symbol} {frame}: kurulum yok.")
-                continue
-            print(f"{symbol} {frame}: {len(setups)} kurulum")
-            for setup in setups:
-                existing = journal.get_ticket("t-" + setup.id.removeprefix("s-"))
-                journal.save_setup(setup)
-                if existing is not None and existing.status != "new":
-                    print(f"  [{setup.id}] bilet {existing.id} zaten '{existing.status}' durumunda; yeniden değerlendirilmedi.")
+            for frame in frames:
+                try:
+                    ltf = data.get_ohlcv(symbol, frame, limit)
+                except Exception as exc:
+                    print(f"{symbol} {frame}: veri alınamadı ({exc})")
                     continue
-                print_setup(setup)
-                evaluated.append(setup)
+                now = datetime.now(UTC)
+                closed = closed_candles(ltf, frame, now)
+                try:
+                    setups = scan_symbol(
+                        symbol,
+                        closed,
+                        htf_df,
+                        timeframe=frame,
+                        account=state,
+                        limits=cfg.risk,
+                        params=cfg.scanner,
+                        fee_rate=cfg.fee_rate,
+                        market=market_type(symbol, cfg.crypto.exchange),
+                        now=now,
+                    )
+                except ValueError as exc:
+                    print(f"{symbol} {frame}: veri reddedildi ({exc})")
+                    continue
+                if not setups:
+                    if not quiet:
+                        print(f"{symbol} {frame}: kurulum yok.")
+                    continue
+                print(f"{symbol} {frame}: {len(setups)} kurulum")
+                for setup in setups:
+                    confirm_with_history(setup, closed, frame, cfg, store)
+                    existing = journal.get_ticket("t-" + setup.id.removeprefix("s-"))
+                    journal.save_setup(setup)
+                    if existing is not None and existing.status != "new":
+                        print(f"  [{setup.id}] bilet {existing.id} zaten '{existing.status}' durumunda; yeniden değerlendirilmedi.")
+                        continue
+                    print_setup(setup)
+                    evaluated.append(setup)
+    finally:
+        if store is not None:
+            store.close()
     if quiet:
         print(f"{len(symbols)} sembol tarandı, {len(evaluated)} yeni değerlendirme.")
     return evaluated
@@ -1458,90 +1675,102 @@ def watch_cycle(args: argparse.Namespace, cfg: Config, journal: Journal, channel
         for ticket_id, reason in expire_entries(broker, journal, cfg, market, now):
             print(f"  [{ticket_id}] {reason}")
     announce_updates(journal, channels)
+    analog_tickets: list[OrderTicket] = []
+    if cfg.analog.enabled and cfg.analog.strategy:
+        try:
+            analog_tickets = analog_strategy(symbols, cfg, journal, {s.symbol for s in fresh if s.ticket is not None})
+        except Exception as exc:  # the analog strategy is an extra: it never breaks the watch
+            print(f"Uyarı: benzer mum stratejisi çalışamadı ({type(exc).__name__}: {exc}); izleme devam ediyor.")
     stats = journal.stats()
-    for setup in fresh:
-        if setup.ticket is None:
-            continue
-        current = journal.get_ticket(setup.ticket.id)
+    offers: list[tuple[str, Setup | None]] = [(s.ticket.id, s) for s in fresh if s.ticket is not None]
+    offers.extend((t.id, None) for t in analog_tickets)
+    for ticket_id, setup in offers:
+        current = journal.get_ticket(ticket_id)
         if current is None or current.status != "new":
             continue
         broker = broker_for(current.symbol)
         details = dict(
             mmr=cfg.risk.mmr,
             stats=stats,
-            narrative=setup.narrative,
+            narrative=setup.narrative if setup is not None else current.reason,
             explanation=explain(current, setup, partial=exits.plan_for_ticket(current, cfg, broker)),
-            killzone=setup.killzone,
+            killzone=setup.killzone if setup is not None else None,
             valid_minutes=cfg.execution.ticket_max_age_minutes,
         )
-        god_on, outcome = False, None
-        if args.demo_auto or god_active(cfg, broker):
-            with SEND_LOCK:
-                god_on = god_active(cfg, broker)  # again: /godkapat or the panel may have switched it off meanwhile
-                if args.demo_auto or god_on:
-                    outcome = submit_unattended(
-                        current.id, broker, journal, cfg, "live" if live_for(current.symbol) else "paper", god_mode=god_on
-                    )
-        if outcome is not None and outcome.status != "god-off":  # god-off: the ticket goes to approval below
-            if outcome.status == "rejected":
-                for line in outcome.lines:
-                    print(line)
-                continue  # retried next wake-up while the ticket is still fresh
+        offer_ticket(args, cfg, journal, channels, current, broker, live_for(current.symbol), details)
+    return len(symbols)
+
+
+def offer_ticket(
+    args: argparse.Namespace, cfg: Config, journal: Journal, channels: list, current: OrderTicket, broker: Broker,
+    live: bool, details: dict,
+) -> None:
+    """A fresh ``new`` ticket (ICT or analog): send it unattended (demo-auto / god mode) or alert it for approval."""
+    god_on, outcome = False, None
+    if args.demo_auto or god_active(cfg, broker):
+        with SEND_LOCK:
+            god_on = god_active(cfg, broker)  # again: /godkapat or the panel may have switched it off meanwhile
+            if args.demo_auto or god_on:
+                outcome = submit_unattended(current.id, broker, journal, cfg, "live" if live else "paper", god_mode=god_on)
+    if outcome is not None and outcome.status != "god-off":  # god-off: the ticket goes to approval below
+        if outcome.status == "rejected":
             for line in outcome.lines:
                 print(line)
-            if outcome.orders:
-                print_orders(outcome.orders)
-            # A sent order is always announced, even if an earlier attempt's problem already was.
-            if not journal.claim_notification(current.id, "sent" if outcome.status == "sent" else f"auto-{outcome.status}"):
-                continue
-            if outcome.status == "sent" and outcome.ticket is not None:
-                alert = notify.ticket_alert(
-                    outcome.ticket,
-                    equity=outcome.equity or 0.0,
-                    headline="god mode: otomatik gönderildi" if god_on else "demo hesapta otomatik gönderildi",
-                    action="\n".join(
-                        [f"Hesap: {broker.name} ({broker.environment})", "Gönderilen emirler:", *_order_lines(outcome.orders),
-                         f"Giriş {cfg.execution.entry_expiry_minutes} dk içinde dolmazsa ya da fiyat önce hedefe giderse emir iptal edilir.",
-                         "Hepsini kapatmak için: tradeagent kill" + (" --live" if live_for(current.symbol) else "")]
-                    ),
-                    **details,
-                )
-            else:
-                alert = notify.Alert(
-                    f"DİKKAT {current.symbol} - otomatik emir sorunu ({outcome.status})",
-                    "\n".join([*outcome.lines, *_order_lines(outcome.orders), f"Bilet: {current.id}"]),
-                )
-            _send(channels, alert)
-            continue
-        if outcome is not None:
-            print(f"  [{current.id}] {outcome.lines[0]}")
-        prepared, state, reasons = prepare_ticket(current, broker, journal, cfg)
-        if reasons:
-            print(f"  [{current.id}] şu an onaya uygun değil:")
-            for reason in reasons:
-                print(f"    - {reason}")
-            continue
-        if not journal.claim_notification(current.id, "new"):
-            continue
-        command = f"tradeagent execute {current.id}" + (" --live" if live_for(current.symbol) else "")
-        buttons = notify.ticket_buttons(current.id) if getattr(args, "telegram_buttons", False) else ()
-        headline = approval_headline(broker, live=live_for(current.symbol))
-        action = (
-            "Onaylamak için bilgisayarınızda şu komutu çalıştırın, ekrandaki son kontrolden sonra ONAY yazın:\n"
-            f"  {command}\nOnaylamazsanız hiçbir emir gönderilmez. Gönderilen giriş "
-            f"{cfg.execution.entry_expiry_minutes} dk içinde dolmazsa ya da fiyat önce hedefe giderse iptal edilir."
-        )
-        if buttons:
-            action = (
-                "Telefondan: aşağıdaki ✅ Onayla düğmesi paneldeki Onayla ile aynı kontrolleri yapıp emri gönderir; "
-                "✖ Reddet bileti kapatır.\nYa da bilgisayardan:\n" + action
+            return  # retried next wake-up while the ticket is still fresh
+        for line in outcome.lines:
+            print(line)
+        if outcome.orders:
+            print_orders(outcome.orders)
+        # A sent order is always announced, even if an earlier attempt's problem already was.
+        if not journal.claim_notification(current.id, "sent" if outcome.status == "sent" else f"auto-{outcome.status}"):
+            return
+        if outcome.status == "sent" and outcome.ticket is not None:
+            alert = notify.ticket_alert(
+                outcome.ticket,
+                equity=outcome.equity or 0.0,
+                headline="god mode: otomatik gönderildi" if god_on else "demo hesapta otomatik gönderildi",
+                action="\n".join(
+                    [f"Hesap: {broker.name} ({broker.environment})", "Gönderilen emirler:", *_order_lines(outcome.orders),
+                     f"Giriş {cfg.execution.entry_expiry_minutes} dk içinde dolmazsa ya da fiyat önce hedefe giderse emir iptal edilir.",
+                     "Hepsini kapatmak için: tradeagent kill" + (" --live" if live else "")]
+                ),
+                **details,
             )
-        if "GERÇEK PARA" in headline:
-            action = "DİKKAT: GERÇEK PARA hesabı - onaylanan emir gerçek parayla gönderilir.\n" + action
-        alert = notify.ticket_alert(prepared, equity=state.equity, action=action, headline=headline, buttons=buttons,
-                                    **details)
+        else:
+            alert = notify.Alert(
+                f"DİKKAT {current.symbol} - otomatik emir sorunu ({outcome.status})",
+                "\n".join([*outcome.lines, *_order_lines(outcome.orders), f"Bilet: {current.id}"]),
+            )
         _send(channels, alert)
-    return len(symbols)
+        return
+    if outcome is not None:
+        print(f"  [{current.id}] {outcome.lines[0]}")
+    prepared, state, reasons = prepare_ticket(current, broker, journal, cfg)
+    if reasons:
+        print(f"  [{current.id}] şu an onaya uygun değil:")
+        for reason in reasons:
+            print(f"    - {reason}")
+        return
+    if not journal.claim_notification(current.id, "new"):
+        return
+    command = f"tradeagent execute {current.id}" + (" --live" if live else "")
+    buttons = notify.ticket_buttons(current.id) if getattr(args, "telegram_buttons", False) else ()
+    headline = approval_headline(broker, live=live)
+    action = (
+        "Onaylamak için bilgisayarınızda şu komutu çalıştırın, ekrandaki son kontrolden sonra ONAY yazın:\n"
+        f"  {command}\nOnaylamazsanız hiçbir emir gönderilmez. Gönderilen giriş "
+        f"{cfg.execution.entry_expiry_minutes} dk içinde dolmazsa ya da fiyat önce hedefe giderse iptal edilir."
+    )
+    if buttons:
+        action = (
+            "Telefondan: aşağıdaki ✅ Onayla düğmesi paneldeki Onayla ile aynı kontrolleri yapıp emri gönderir; "
+            "✖ Reddet bileti kapatır.\nYa da bilgisayardan:\n" + action
+        )
+    if "GERÇEK PARA" in headline:
+        action = "DİKKAT: GERÇEK PARA hesabı - onaylanan emir gerçek parayla gönderilir.\n" + action
+    alert = notify.ticket_alert(prepared, equity=state.equity, action=action, headline=headline, buttons=buttons,
+                                **details)
+    _send(channels, alert)
 
 
 def write_watch_status(cfg: Config, status: dict) -> None:
@@ -1886,6 +2115,109 @@ def cmd_telegram_bot(args: argparse.Namespace, cfg: Config) -> int:
     return EXIT_OK
 
 
+# --- history download and analog backtest ----------------------------------------------------------------------
+
+
+def _history_timeframes(text: str | None, cfg: Config) -> list[str]:
+    frames = [t.strip() for t in str(text).split(",") if t.strip()] if text else list(cfg.analog.timeframes)
+    unknown = [t for t in frames if t not in TIMEFRAME_MS]
+    if not frames or unknown:
+        raise ValueError(f"geçersiz zaman dilimi: {', '.join(unknown) or text!r} (geçerli: {', '.join(TIMEFRAME_MS)})")
+    return frames
+
+
+def cmd_history(args: argparse.Namespace, cfg: Config) -> int:
+    """Download closed candles into the local history file (resumable; Ctrl+C keeps what was saved)."""
+    try:
+        frames = _history_timeframes(args.tf, cfg)
+    except ValueError as exc:
+        print(f"Hata: {exc}")
+        return EXIT_REJECTED
+    bars = args.bars if args.bars is not None else cfg.analog.history_bars
+    if not 100 <= bars <= 200_000:
+        print("Hata: --bars 100 ile 200000 arasında olmalı.")
+        return EXIT_REJECTED
+    symbols = resolve_symbols(args, cfg)
+    client = MarketData(cfg.crypto.exchange).ccxt_client()
+    store = HistoryStore(cfg.history_path)
+    failed = False
+    try:
+        print(f"Geçmiş veri: {len(symbols)} sembol x {', '.join(frames)}, her biri {bars} mum -> {cfg.history_path}")
+        for symbol in symbols:
+            if asset_class(symbol) != "crypto":
+                print(f"{symbol}: yalnızca kripto pariteleri indirilebilir (borsa geçmişi); atlandı.")
+                continue
+            for timeframe in frames:
+                label = f"{symbol} {timeframe}"
+                try:
+                    added = fetch_history(
+                        client, store, symbol, timeframe, bars, exchange=cfg.crypto.exchange,
+                        progress=lambda count, label=label: print(f"  {label}: {count} mum kayıtlı"),
+                    )
+                except Exception as exc:  # one pair's outage must not stop the others
+                    failed = True
+                    print(f"{label}: indirilemedi ({exc}); tekrar çalıştırınca kaldığı yerden devam eder.")
+                    continue
+                print(f"{label}: +{added} yeni, toplam {store.count(cfg.crypto.exchange, symbol, timeframe)} mum")
+    finally:
+        store.close()
+    print("Tamam. Yarıda kalırsa aynı komutu tekrar çalıştırın; yalnızca eksik mumlar indirilir.")
+    return EXIT_ABORTED if failed else EXIT_OK
+
+
+def cmd_analog_backtest(args: argparse.Namespace, cfg: Config) -> int:
+    """Walk-forward test of the analog strategy on the stored history (only past candles at each point)."""
+    if args.tf not in TIMEFRAME_MS:
+        print(f"Hata: geçersiz zaman dilimi: {args.tf}")
+        return EXIT_REJECTED
+    if not 2 <= args.k <= 10 or args.step < 1:
+        print("Hata: --k 2 ile 10 arasında, --step en az 1 olmalı.")
+        return EXIT_REJECTED
+    if not cfg.history_path.exists():
+        print(f"Geçmiş veri yok. Önce indirin: tradeagent history --symbols {args.symbols} --tf {args.tf}")
+        return EXIT_ABORTED
+    params = cfg.analog.params()
+    store = HistoryStore(cfg.history_path)
+    try:
+        frames = {s: store.load(cfg.crypto.exchange, s, args.tf, args.bars or cfg.analog.history_bars)
+                  for s in parse_symbols(args.symbols)}
+    finally:
+        store.close()
+    warmup = max(params.top_n * 10, 1000)
+    status = EXIT_OK
+    for symbol, frame in frames.items():
+        if len(frame) <= warmup + params.horizon:
+            print(f"{symbol} {args.tf}: yetersiz geçmiş ({len(frame)} mum; en az {warmup + params.horizon + 1}). "
+                  f"Önce: tradeagent history --symbols {symbol} --tf {args.tf}")
+            status = EXIT_ABORTED
+            continue
+        started = time.monotonic()
+        report = analog.backtest(frame, args.k, params, fee_rate=cfg.fee_rate, warmup=warmup, step=args.step,
+                                 trail=cfg.analog.trail)
+        exits_by_reason = Counter(t.reason for t in report.trades)
+        reasons = {"stop": "stop", "take_profit": "hedef", "trail": "iz süren stop", "timeout": "süre doldu"}
+        rows = [
+            ("Veri", f"{len(frame)} mum ({frame.index[0]:%d.%m.%Y} - {frame.index[-1]:%d.%m.%Y}), "
+                     f"ilk {warmup} mum yalnızca geçmiş olarak"),
+            ("Değerlendirilen", f"{report.evaluated} nokta (her {args.step} mumda bir, açık işlem yokken)"),
+            ("İşlem sayısı", f"{report.count}"),
+            ("Kazanma oranı", f"%{report.win_rate * 100:.1f}"),
+            ("Ortalama R", f"{report.avg_r:+.3f}"),
+            ("Toplam", f"{report.total_r:+.2f} R"),
+            ("Maks. drawdown", f"{report.max_drawdown_r:.2f} R"),
+            ("Çıkışlar", ", ".join(f"{reasons[k]} {v}" for k, v in exits_by_reason.most_common()) or "-"),
+            ("Süre", f"{time.monotonic() - started:.1f} sn"),
+        ]
+        print(f"Benzer mum geri testi: {symbol} {args.tf}, son {args.k} mum")
+        for label, value in rows:
+            print(f"  {label:<16}: {value}")
+        if report.count < 30:
+            print("  Uyarı: 30'dan az işlem var; bu sonuç tesadüf olabilir, karar için yeterli değil.")
+    print("Not: her noktada yalnızca o ana kadarki mumlar kullanıldı; komisyon (fee_rate) dahil, kayma (slippage) "
+          "dahil değil. Geçmişte işe yarayan bir yapı gelecekte de işe yarayacak diye bir garanti yok.")
+    return status
+
+
 # --- entry point --------------------------------------------------------------------------------------------
 
 
@@ -1960,6 +2292,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="YALNIZCA demo/paper hesapta: uygun bileti onay beklemeden gönderir (gerçek para hesabında reddedilir)",
     )
 
+    history_cmd = sub.add_parser("history", help="benzer mum taraması için geçmiş mumları indirir (kaldığı yerden devam eder)")
+    history_targets = history_cmd.add_mutually_exclusive_group(required=True)
+    history_targets.add_argument("--symbols", help="virgülle ayrılmış, ör. BTC/USDT:USDT,ETH/USDT:USDT")
+    history_targets.add_argument("--universe", action="store_true", help="Binance'taki pariteler (24s hacme göre; config 'universe' ve risk.allowlist ile süzülür)")
+    history_cmd.add_argument("--top", type=int, help="universe: en yüksek hacimli kaç parite (0 = hepsi; varsayılan config)")
+    history_cmd.add_argument("--tf", help="zaman dilimleri, ör. 5m,15m,30m,1h,4h (varsayılan config analog.timeframes)")
+    history_cmd.add_argument("--bars", type=int, help="sembol ve zaman dilimi başına mum sayısı (varsayılan config analog.history_bars)")
+
+    backtest = sub.add_parser("analog-backtest", help="benzer mum stratejisini kayıtlı geçmişte adım adım dener (gerçek para öncesi)")
+    backtest.add_argument("--symbols", required=True, help="virgülle ayrılmış, ör. BTC/USDT:USDT")
+    backtest.add_argument("--tf", default="1h", help="zaman dilimi (varsayılan 1h)")
+    backtest.add_argument("--k", type=int, default=3, help="son kaç mumun şekli (2-5, varsayılan 3)")
+    backtest.add_argument("--step", type=int, default=4, help="kaç mumda bir değerlendirilir (varsayılan 4; 1 = her mum, yavaş)")
+    backtest.add_argument("--bars", type=int, help="kullanılacak geçmiş mum sayısı (varsayılan config analog.history_bars)")
+
     risk = sub.add_parser("risk-calc", help="pozisyon büyüklüğü ve likidasyon hesabı")
     risk.add_argument("--equity", type=float, required=True, help="hesap özsermayesi")
     risk.add_argument("--risk", type=float, required=True, help="işlem başına risk, yüzde (ör. 0.5)")
@@ -1984,6 +2331,8 @@ COMMANDS = {
     "telegram-bot": cmd_telegram_bot,
     "panel": cmd_panel,
     "risk-calc": cmd_risk_calc,
+    "history": cmd_history,
+    "analog-backtest": cmd_analog_backtest,
 }
 
 
