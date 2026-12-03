@@ -178,6 +178,12 @@ def account_brokers(cfg: Config, live_flag: bool) -> list[Broker]:
 # --- journal synchronisation / account state ------------------------------------------------------------
 
 
+_PAPER_CANCEL_TR = {
+    "tp1_first": "fiyat girişe gelmeden ilk kâr hedefine (tp1) ulaştı; emir iptal edildi",
+    "target_first": "fiyat girişe gelmeden hedef 1'e ulaştı; emir iptal edildi",
+}
+
+
 def journal_paper_state(broker: PaperBroker, journal: Journal) -> None:
     """Copy paper fills into the journal and mirror bracket status onto tickets."""
     for fill in broker.fills:
@@ -199,7 +205,8 @@ def journal_paper_state(broker: PaperBroker, journal: Journal) -> None:
                 note=f"kapandı ({bracket.exit_reason}) {num(bracket.exit_price)}, R {num(bracket.r)}",
             )
         else:
-            journal.set_ticket_status(bracket.ticket_id, target, note=f"paper durumu: {bracket.status}")
+            note = _PAPER_CANCEL_TR.get(bracket.exit_reason or "") if target == "canceled" else None
+            journal.set_ticket_status(bracket.ticket_id, target, note=note or f"paper durumu: {bracket.status}")
 
 
 def reconcile_live_tickets(broker: Broker, journal: Journal) -> None:
@@ -358,9 +365,12 @@ def current_price(broker: Broker, cfg: Config, symbol: str) -> float | None:
         return None
 
 
-def stale_split(ticket: OrderTicket, price: float | None, cfg: Config, now: datetime) -> tuple[list[str], list[str]]:
-    """(hard, soft): hard = the order itself would be broken (price already through the stop);
-    soft = the ticket may be stale (target reached, moved past entry, old, price unknown)."""
+def stale_split(
+    ticket: OrderTicket, price: float | None, cfg: Config, now: datetime, *, tp1: float | None = None
+) -> tuple[list[str], list[str]]:
+    """(hard, soft): hard = the order itself would be broken (price already through the stop, or past
+    ``tp1``, the staged take-profit's first exit the broker would place); soft = the ticket may be
+    stale (target reached, moved past entry, old, price unknown)."""
     hard: list[str] = []
     reasons: list[str] = []
     limits = cfg.execution
@@ -373,6 +383,13 @@ def stale_split(ticket: OrderTicket, price: float | None, cfg: Config, now: date
             hard.append(f"Fiyat ({num(price)}) stop seviyesini ({num(ticket.stop)}) zaten geçmiş; kurulum bozuldu.")
         elif target is not None and (price - target) * sign >= 0:
             reasons.append(f"Fiyat ({num(price)}) hedef 1'e ({num(target)}) zaten ulaşmış; fırsat kaçtı.")
+        elif tp1 is not None and (price - tp1) * sign >= 0:
+            # The reduce-only tp1 leg would trigger at once (Binance -2021), and an entry whose tp1 is reached
+            # before it fills is cancelled anyway: the trade cannot be sent as planned.
+            hard.append(
+                f"Fiyat ({num(price)}) ilk kâr hedefini (tp1 {num(tp1)}) zaten geçmiş; kademeli kâr emri hemen "
+                "tetiklenir, bilet gönderilmez. Fiyat geri gelirse yeniden tarayın."
+            )
         else:
             # A limit entry may rest while price is on the target side (waiting for the pullback).
             # Only a move through the entry towards the stop makes the ticket stale.
@@ -392,10 +409,25 @@ def stale_split(ticket: OrderTicket, price: float | None, cfg: Config, now: date
     return hard, reasons
 
 
-def stale_reasons(ticket: OrderTicket, price: float | None, cfg: Config, now: datetime) -> list[str]:
+def stale_reasons(
+    ticket: OrderTicket, price: float | None, cfg: Config, now: datetime, *, tp1: float | None = None
+) -> list[str]:
     """Why a ticket is too old or the market has moved away from it (hard and soft together)."""
-    hard, soft = stale_split(ticket, price, cfg, now)
+    hard, soft = stale_split(ticket, price, cfg, now, tp1=tp1)
     return hard + soft
+
+
+def placed_tp1(broker: Broker, ticket: OrderTicket) -> float | None:
+    """The ``tp1`` price ``broker`` would place for ``ticket``; ``None`` for a single take-profit, a
+    broker without staged exits, or when the venue cannot be asked."""
+    planner = getattr(broker, "partial_plan", None)
+    if planner is None:
+        return None
+    try:
+        plan = planner(ticket)
+    except Exception:  # no plan known: the venue checks the legs itself
+        return None
+    return plan.tp1_price if plan is not None else None
 
 
 # Rules that make an order impossible or nonsensical: they block even the user's own trade.
@@ -424,7 +456,9 @@ def prepare_ticket(
     reasons = [v.message for v in check_ticket(prepared, state, cfg.risk)]
     if not reasons:
         reasons.extend(broker.venue_problems(prepared))
-    reasons.extend(stale_reasons(prepared, current_price(broker, cfg, prepared.symbol), cfg, datetime.now(UTC)))
+    reasons.extend(stale_reasons(
+        prepared, current_price(broker, cfg, prepared.symbol), cfg, datetime.now(UTC), tp1=placed_tp1(broker, prepared)
+    ))
     return prepared, state, reasons
 
 
@@ -449,7 +483,9 @@ def prepare_user_ticket(
     warnings = [v.message for v in violations if v.code not in HARD_RULES]
     if not blocking:
         blocking.extend(broker.venue_problems(prepared))
-    hard, soft = stale_split(prepared, current_price(broker, cfg, prepared.symbol), cfg, datetime.now(UTC))
+    hard, soft = stale_split(
+        prepared, current_price(broker, cfg, prepared.symbol), cfg, datetime.now(UTC), tp1=placed_tp1(broker, prepared)
+    )
     return prepared, state, blocking + hard, warnings + soft
 
 
@@ -457,10 +493,12 @@ def recheck_after_confirmation(
     ticket: OrderTicket, broker: Broker, journal: Journal, cfg: Config, *, quick: bool = False, user: bool = False
 ) -> list[str]:
     """Risk engine and stale-ticket guard on exactly the confirmed ticket, with fresh account state.
-    For a ``user`` trade only the hard rules and a price already through the stop block."""
+    For a ``user`` trade only the hard rules and a price already through the stop (or past tp1) block."""
     state = account_state(broker, journal, exclude=ticket.id, goal=cfg.goal, quick=quick)
     violations = check_ticket(ticket, state, cfg.risk)
-    hard, soft = stale_split(ticket, current_price(broker, cfg, ticket.symbol), cfg, datetime.now(UTC))
+    hard, soft = stale_split(
+        ticket, current_price(broker, cfg, ticket.symbol), cfg, datetime.now(UTC), tp1=placed_tp1(broker, ticket)
+    )
     if user:
         return [v.message for v in violations if v.code in HARD_RULES] + hard
     return [v.message for v in violations] + hard + soft
@@ -1084,12 +1122,14 @@ def _order_lines(orders: list[OrderResult]) -> list[str]:
     return [f"  {o.role} {o.side} {num(o.qty)} @ {num(o.price)} [{o.status}]" for o in orders]
 
 
-def _target_touched(ticket: OrderTicket, since: datetime, data) -> bool:
-    """Whether price reached target 1 after ``since`` (1m candles that opened after the order was
-    sent, so price action from before the entry existed never counts); unknown data counts as no."""
-    target = ticket.take_profit
-    if target is None:
+def _target_touched(ticket: OrderTicket, since: datetime, data, tp1: float | None = None) -> bool:
+    """Whether price reached target 1, or the nearer ``tp1`` of a staged take-profit, after ``since``
+    (1m candles that opened after the order was sent, so price action from before the entry existed
+    never counts); unknown data counts as no."""
+    levels = [level for level in (ticket.take_profit, tp1) if level is not None]
+    if not levels:
         return False
+    target = min(levels) if ticket.side.value == "long" else max(levels)
     try:
         candles = data.get_ohlcv(ticket.symbol, "1m", 1000)
     except Exception:
@@ -1103,7 +1143,7 @@ def _target_touched(ticket: OrderTicket, since: datetime, data) -> bool:
 
 
 def expire_entries(broker: Broker, journal: Journal, cfg: Config, data, now: datetime) -> list[tuple[str, str]]:
-    """Cancel sent-but-unfilled entries that are too old or whose target was reached first."""
+    """Cancel sent-but-unfilled entries that are too old or whose target (or tp1) was reached first."""
     expired: list[tuple[str, str]] = []
     limit = timedelta(minutes=cfg.execution.entry_expiry_minutes)
     for ticket in journal.open_tickets(broker.name):
@@ -1113,10 +1153,14 @@ def expire_entries(broker: Broker, journal: Journal, cfg: Config, data, now: dat
         submitted = datetime.fromisoformat(row["submitted_at"]) if row.get("submitted_at") else None
         if submitted is None:
             continue
+        # A tp1 leg rests on the venue before the entry: touched first, it triggers with no position and
+        # is used up, so the entry would later fill with only part of the quantity under a take-profit.
+        tp1 = next((o["price"] for o in journal.orders_for(ticket.id) if o["role"] == "tp1" and o["price"]), None)
         if now - submitted >= limit:
             reason = f"giriş {cfg.execution.entry_expiry_minutes} dk içinde dolmadı; emir iptal edildi"
-        elif _target_touched(ticket, submitted, data):
-            reason = "fiyat girişe gelmeden hedef 1'e ulaştı; emir iptal edildi"
+        elif _target_touched(ticket, submitted, data, tp1):
+            level = "hedef 1'e" if tp1 is None else "ilk kâr hedefine (tp1)"  # tp1 always lies before target 1
+            reason = f"fiyat girişe gelmeden {level} ulaştı; emir iptal edildi"
         else:
             continue
         outcome = broker.cancel_entry(ticket)
@@ -1182,7 +1226,10 @@ def _handle_partial(
     raw_level = exits.breakeven_price(ticket, ticket.fee_rate)
     _, level, _ = broker.normalize_prices(symbol, ticket.side, ticket.entry, raw_level, [])  # rounded toward profit
     stops = [o.price for o in broker.get_open_orders(symbol) if o.role == "stop" and o.price is not None]
-    if stops and all((stop - level) * sign >= 0 for stop in stops):  # never loosen a stop the user already raised
+    # Never loosen a stop the user already raised: the move cancels every stop, so the best one decides
+    # (an old stop whose cancel failed may still sit next to it).
+    best = (max(stops) if sign > 0 else min(stops)) if stops else None
+    if best is not None and (best - level) * sign >= 0:
         if journal.mark_partial(ticket.id, f"kısmi kâr alındı: {taken}; stop zaten girişte ya da daha iyi"):
             _send(channels, notify.Alert(
                 title, f"{head}\nStop zaten girişte ya da daha iyi bir yerde; kalan pozisyon zarar etmez.",

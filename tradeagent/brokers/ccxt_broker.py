@@ -752,14 +752,24 @@ class CcxtBroker(Broker):
     def partial_fill(self, ticket: OrderTicket) -> tuple[float, float] | None:
         """(quantity, average price) of the ticket's ``tp1`` leg once it has triggered and filled;
         ``None`` while it is working, was cancelled or never existed. Raises ``OrderStateUnknown``
-        when the venue cannot be asked."""
+        when the venue cannot be asked.
+
+        A triggered leg can execute nothing (no position yet, already reduced, a reduce-only
+        reject): only the executed quantity counts. When the venue states none, the leg counts
+        only if the position has shrunk by its amount."""
         raw = self._lookup(ticket.symbol, client_order_ids(ticket.id)["tp1"], True)
         if raw is None:
             return None
         status = str(raw.get("status") or "").lower()
         if status in _OPEN_STATUSES or status in _GONE_STATUSES:
             return None
-        qty = float(raw.get("filled") or raw.get("amount") or 0.0)
+        if raw.get("filled") is not None:
+            qty = float(raw["filled"])
+        else:
+            qty = float(raw.get("amount") or 0.0)
+            held = [p.qty for p in self.get_positions() if p.symbol == ticket.symbol]
+            if not held or ticket.qty - held[0] < qty - 1e-9 * ticket.qty:
+                return None
         if qty <= 0:
             return None
         keys = ("average", "price", "takeProfitPrice", "triggerPrice", "stopPrice")

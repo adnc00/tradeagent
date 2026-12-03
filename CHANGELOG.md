@@ -42,6 +42,11 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [
 - Telegram botu iki yerde dinlenince basışlar ve `/godkapat` yanlış makineye gidebiliyordu: aynı klasörde ikinci dinleyici artık başlamaz; başka bir makinede de dinleniyorsa Telegram'a (saatte en fazla bir kez) makine adıyla uyarı gelir; `/durum` ve `/godkapat` cevabı hangi makinenin verdiğini yazar. Yeni `.env` ayarı `TELEGRAM_POLLER=false`: bu makine botu dinlemez (sunucudaki servis bu satırı yok sayar). `install-watch-task.ps1` görevi yeniden kurarken ya da kaldırırken arkada kalan eski `watch` sürecini de durdurur.
 - Telegram onayında emir durumu belirsiz kaldığında (bağlantı koptu, journal'a yazılamadı) cevap artık "Gönderilemedi" değil "DURUM BELİRSİZ - borsayı kontrol edin"; gönderilen emirler listelenir.
 - `/durum` ve diğer komutlar yalnızca botla kendi özel sohbetinizde çalışır; bir gruptan ya da başkasından gelen mesaja bot hiç cevap vermez (hesap bilgisi gruba gitmez).
+- Giriş dolmadan fiyat ilk kâr hedefine (`tp1`) ulaşırsa giriş ve koruyucu emirler iptal edilir (hedef 1'de olduğu gibi). Önceden borsadaki `tp1` emri pozisyon yokken tetiklenip boşa gidiyor, giriş sonradan dolunca pozisyonun yarısı kâr emri olmadan kalıyordu. Paper simülasyonu da aynı kuralı uygular.
+- Tetiklenen ama hiçbir şey kapatmayan bir `tp1` emri artık "Kısmi kâr alındı" sayılmaz: yalnızca borsanın bildirdiği gerçekleşen miktar sayılır; bildirilmezse pozisyonun gerçekten küçüldüğü kontrol edilir. Sahte bildirim gitmez, stop boşuna taşınmaz.
+- Fiyatı `tp1`'i zaten geçmiş (ama hedefe ulaşmamış) bir bilet gönderilmez ve nedeni yazılır. Önceden borsa `tp1` emrini reddediyor (-2021), bütün bilet geri alınıyordu; god mode her taramada yeniden deniyordu.
+- Kısmi kârdan sonra stop girişe çekilirken borsada iki stop varsa en iyisine bakılır; kullanıcının yükselttiği daha iyi stop artık iptal edilmez.
+- Grafikteki "Kısmi kâr" çizgisi: elle açılan (Yeni işlem) biletlerde de çizilir, onay penceresi kendi hesapladığı `tp1`'i grafiğe verir; gönderilmiş biletlerde borsaya konan (tick'e yuvarlanmış) `tp1` çizilir ve `tp1` dolunca kalkar.
 
 ## [0.11.0] - 2026-11-26
 
