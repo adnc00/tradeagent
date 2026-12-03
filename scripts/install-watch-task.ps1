@@ -34,6 +34,17 @@ param(
 $ErrorActionPreference = "Stop"
 $project = Split-Path -Parent $PSScriptRoot
 
+# Ending the task stops its cmd.exe only; the python child (or a watch started by hand) keeps running,
+# keeps trading and keeps listening to the Telegram bot next to the new one. Stop them too.
+function Stop-LeftoverWatch {
+    $watchers = Get-CimInstance Win32_Process |
+        Where-Object { $_.Name -match '^(python|pythonw|tradeagent)(\d|\.)*\.exe$' -and $_.CommandLine -match 'tradeagent' -and $_.CommandLine -match '\swatch(\s|$)' }
+    foreach ($process in $watchers) {
+        Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+        Write-Host "Durduruldu: eski izleme süreci (PID $($process.ProcessId))"
+    }
+}
+
 if ($Remove) {
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -42,6 +53,7 @@ if ($Remove) {
     } else {
         Write-Host "Görev zaten yok: $TaskName"
     }
+    Stop-LeftoverWatch
     return
 }
 
@@ -74,6 +86,7 @@ $settings = New-ScheduledTaskSettingsSet `
 
 # A running instance keeps its old arguments (MultipleInstances IgnoreNew): stop it first.
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
+Stop-LeftoverWatch
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings `
     -Description "tradeagent 7/24 izleme ($watchArgs)" -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName

@@ -2,7 +2,9 @@
 
 Every table carries ``reason`` (why the row exists: setup narrative, exit
 reason, order role) and ``notes`` (an append-only, timestamped event log).
-The ``equity_snapshots`` table backs the daily/weekly loss limits.
+The ``equity_snapshots`` table backs the daily/weekly loss limits. ``income_events``
+keeps the venue's income history (append-only, so P&L older than the venue's
+retention stays counted) and ``income_sync`` how far that copy reaches.
 """
 
 import json
@@ -13,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from tradeagent.brokers.base import Fill, OrderResult
+from tradeagent.brokers.base import Fill, IncomeEvent, OrderResult
 from tradeagent.ict import NEW_YORK
 from tradeagent.models import OrderTicket, Setup
 from tradeagent.risk import rr, ticket_risk_amount
@@ -129,6 +131,28 @@ CREATE TABLE IF NOT EXISTS notifications (
     kind TEXT NOT NULL,
     sent_at TEXT NOT NULL,
     PRIMARY KEY (ticket_id, kind)
+);
+CREATE TABLE IF NOT EXISTS income_events (
+    broker TEXT NOT NULL,
+    key TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    symbol TEXT,
+    kind TEXT NOT NULL,
+    amount REAL NOT NULL,
+    asset TEXT NOT NULL,
+    approx INTEGER NOT NULL DEFAULT 0,
+    trade_id TEXT,
+    tran_id TEXT,
+    PRIMARY KEY (broker, key)
+);
+CREATE INDEX IF NOT EXISTS income_events_broker_ts ON income_events (broker, ts);
+CREATE TABLE IF NOT EXISTS income_sync (
+    broker TEXT PRIMARY KEY,
+    covered_from TEXT,
+    synced_until TEXT,
+    synced_at TEXT,
+    attempted_at TEXT,
+    error TEXT
 );
 """
 
@@ -553,6 +577,68 @@ class Journal:
                 total += float(row["pnl"])
         return total
 
+    # --- the venue's income history -----------------------------------------------------------
+
+    @staticmethod
+    def _income_key(event: IncomeEvent) -> str:
+        if event.tran_id:
+            return f"t:{event.tran_id}:{event.kind}:{event.symbol or ''}"
+        return f"x:{_iso(event.time)}:{event.symbol or ''}:{event.kind}:{event.amount!r}:{event.trade_id or ''}"
+
+    def store_income(self, broker: str, events: list[IncomeEvent]) -> int:
+        """Append ``events`` of ``broker``; lines already stored are skipped. Returns how many were new."""
+        with self._conn:
+            before = self._conn.total_changes
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO income_events (broker, key, ts, symbol, kind, amount, asset, approx, trade_id, "
+                "tran_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (broker, self._income_key(e), _iso(e.time), e.symbol, e.kind, e.amount, e.asset, int(e.approx),
+                     e.trade_id, e.tran_id)
+                    for e in events
+                ],
+            )
+            return self._conn.total_changes - before
+
+    def income_events(self, broker: str, since: datetime | None = None) -> list[IncomeEvent]:
+        """``broker``'s stored income lines at or after ``since`` (all when ``None``), oldest first."""
+        query = "SELECT * FROM income_events WHERE broker = ?"
+        args: tuple = (broker,)
+        if since is not None:
+            query += " AND ts >= ?"
+            args += (_iso(since),)
+        rows = self._conn.execute(query + " ORDER BY ts, rowid", args)
+        return [
+            IncomeEvent(_parse_required(r["ts"]), r["symbol"], r["kind"], float(r["amount"]), r["trade_id"], r["asset"],
+                        r["tran_id"], bool(r["approx"]))
+            for r in rows
+        ]
+
+    def income_sync(self, broker: str) -> dict[str, Any]:
+        """How far ``broker``'s stored income reaches: ``covered_from`` (complete from there on),
+        ``synced_until`` and ``synced_at`` (last successful read), ``attempted_at`` and ``error``."""
+        row = self._conn.execute("SELECT * FROM income_sync WHERE broker = ?", (broker,)).fetchone()
+        if row is None:
+            return {"covered_from": None, "synced_until": None, "synced_at": None, "attempted_at": None, "error": None}
+        return {
+            "covered_from": _parse(row["covered_from"]),
+            "synced_until": _parse(row["synced_until"]),
+            "synced_at": _parse(row["synced_at"]),
+            "attempted_at": _parse(row["attempted_at"]),
+            "error": row["error"],
+        }
+
+    def set_income_sync(self, broker: str, **fields: datetime | str | None) -> None:
+        """Update the sync record of ``broker`` (``covered_from``, ``synced_until``, ``synced_at``,
+        ``attempted_at``, ``error``)."""
+        allowed = ("covered_from", "synced_until", "synced_at", "attempted_at", "error")
+        values = {k: (_iso(v) if isinstance(v, datetime) else v) for k, v in fields.items() if k in allowed}
+        with self._conn:
+            self._conn.execute("INSERT OR IGNORE INTO income_sync (broker) VALUES (?)", (broker,))
+            if values:
+                assignments = ", ".join(f"{k} = ?" for k in values)
+                self._conn.execute(f"UPDATE income_sync SET {assignments} WHERE broker = ?", (*values.values(), broker))
+
     def tickets_without_result(self, broker: str) -> list[OrderTicket]:
         """Sent tickets on ``broker`` that closed but have no R recorded yet."""
         rows = self._conn.execute(
@@ -580,6 +666,13 @@ class Journal:
             (*OPEN_STATUSES, _iso(new_since)),
         )
         return [dict(r) for r in rows]
+
+    def symbols_in_flight(self) -> set[str]:
+        """Symbols of tickets being sent, just sent or of unknown state (any broker, any process)."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT symbol FROM tickets WHERE status IN ('submitting', 'submitted', 'unknown')"
+        )
+        return {row["symbol"] for row in rows}
 
     # --- notifications (watch loop) -------------------------------------------------------------
 

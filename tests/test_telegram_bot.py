@@ -286,13 +286,13 @@ def test_a_stranger_cannot_approve(config_path, api, logs):
     assert api.of("editMessageReplyMarkup") == []
 
 
-def test_a_stranger_message_gets_yetkisiz(config_path, api, logs):
+def test_a_stranger_message_is_dropped_without_a_reply(config_path, api, logs):
     api.batches.append([text(1, "/godkapat", sender=STRANGER)])
     cfg = load_config(config_path)
     god.save(cfg, god.GodState(on=True, start_capital=100.0, target=1000.0))
     poll(make_bot(config_path, api, logs), config_path)
-    (reply,) = api.of("sendMessage")
-    assert reply["chat_id"] == STRANGER and reply["text"] == "Yetkisiz"
+    assert api.of("sendMessage") == []
+    assert any("yetkisiz mesaj" in line for line in logs)
     assert god.load(cfg).on is True
 
 

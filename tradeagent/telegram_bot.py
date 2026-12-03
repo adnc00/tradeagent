@@ -2,9 +2,11 @@
 
 A daemon thread long-polls the Bot API (``getUpdates``). Safety rules:
 
-* Only updates whose ``from.id`` is the configured private chat (``TELEGRAM_CHAT_ID``,
-  a positive id: the user's own Telegram account) are acted on; anyone else gets
-  "Yetkisiz" and is ignored.
+* Only updates from the configured private chat (``TELEGRAM_CHAT_ID``, a positive id: the
+  user's own Telegram account) are acted on: ``from.id`` and the chat's id must both be it
+  (a private chat's id is the user's id). A button press from anyone or anywhere else gets
+  "Yetkisiz"; a message is dropped without a reply (nothing leaks into a group, and a
+  spammed chat cannot queue replies in front of a real press).
 * "Onayla" runs exactly the panel's single-click approval (``actions.execute``: the
   same broker selection, hard rules, stale checks, atomic claim and re-check). It
   holds ``cli.SEND_LOCK`` (shared with the watch cycle) and re-checks right before
@@ -16,28 +18,40 @@ A daemon thread long-polls the Bot API (``getUpdates``). Safety rules:
   restart never replays an old press. The thread never crashes the process: it
   logs, backs off (up to a minute) and keeps polling. The bot token never
   appears in a log line.
+* One poller per bot: a lock file in ``data_dir`` refuses a second poller on the same
+  folder, and when Telegram reports another poller elsewhere (HTTP 409) the user is told
+  in the chat, naming this host. ``/durum`` and ``/godkapat`` replies name the host too.
 """
 
 import json
+import socket
 import threading
+import time
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from tradeagent import actions, cli, god, notify, panel
+from tradeagent import actions, cli, filelock, god, notify, panel
 from tradeagent.journal import Journal
 from tradeagent.risk import ticket_metrics
 
 OFFSET_FILE = "telegram_offset.json"
 BUTTONS_FILE = "telegram_buttons.json"
+POLLER_LOCK_FILE = "telegram_poller.lock"
 POLL_TIMEOUT = 25
 ALLOWED_UPDATES = ["callback_query", "message"]
 MAX_BACKOFF = 60.0
 APPROVE, REJECT = "ok", "no"
 UNAUTHORIZED = "Yetkisiz"
 NOT_WAITING = "Bu bilet artık beklemiyor"
+UNCERTAIN = "DURUM BELİRSİZ - borsayı kontrol edin"
+ALREADY_POLLING = (
+    "Telegram onay botu: bu klasörü (data_dir) başka bir süreç zaten dinliyor (watch ya da telegram-bot); "
+    "ikinci dinleyici başlatılmadı."
+)
+CONFLICT_ALERT_EVERY = 3600.0  # seconds between two "the bot is polled twice" messages
 CONFLICT = (
     "Telegram onay botu: Bu bot başka bir bilgisayarda/sunucuda da çalışıyor; yalnızca bir yerde çalıştırın "
     "(aynı bot iki yerde dinlenirse Telegram ikisini de reddeder)."
@@ -58,6 +72,14 @@ _STATUS_TR = {
     "canceled": "iptal edildi / reddedildi",
 }
 _FILE_LOCK = threading.Lock()  # the watch thread records buttons while the poller removes them
+
+
+class PollerBusy(Exception):
+    """Another poller already listens for this ``data_dir``."""
+
+
+def host_name() -> str:
+    return socket.gethostname() or "bilinmeyen makine"
 
 
 def _now() -> datetime:
@@ -193,10 +215,27 @@ class TelegramApprovals:
         stored = _read_json(self._offset_path).get("offset")
         self._offset: int | None = stored if isinstance(stored, int) else None
         self._conflict_reported = False
+        self._conflict_alerted_at: float | None = None
+        self._poller_lock = None
 
     # --- the loop -------------------------------------------------------------------------------------------
 
+    def claim(self) -> None:
+        """Take this ``data_dir``'s poller lock (held until ``release``); ``PollerBusy`` if another has it."""
+        if self._poller_lock is not None:
+            return
+        try:
+            self._poller_lock = filelock.acquire(Path(self.cfg.data_dir) / POLLER_LOCK_FILE, 0)
+        except filelock.LockBusy:
+            raise PollerBusy(ALREADY_POLLING) from None
+
+    def release(self) -> None:
+        handle, self._poller_lock = self._poller_lock, None
+        if handle is not None:
+            filelock.release(handle)
+
     def start(self) -> threading.Thread:
+        self.claim()
         thread = threading.Thread(target=self.run, name="telegram-onay", daemon=True)
         thread.start()
         return thread
@@ -206,6 +245,11 @@ class TelegramApprovals:
 
     def run(self) -> None:
         """Poll until ``stop``; every error is logged and backed off, never raised."""
+        try:
+            self.claim()
+        except PollerBusy as exc:
+            self._log(str(exc))
+            return
         journal: Journal | None = None
         delay = 0.0
         try:
@@ -223,15 +267,31 @@ class TelegramApprovals:
         finally:
             if journal is not None:
                 journal.close()
+            self.release()
 
     def _report(self, exc: Exception, delay: float) -> None:
         if isinstance(exc, TelegramApiError) and exc.status == 409:
             if not self._conflict_reported:
                 self._log(CONFLICT)
                 self._conflict_reported = True
+            self._alert_conflict()
             return
         text = self.api.redact(f"{type(exc).__name__}: {exc}")
         self._log(f"Telegram onay botu hatası ({text}); {delay:.0f} sn sonra yeniden denenecek.")
+
+    def _alert_conflict(self) -> None:
+        """Tell the user in the chat (at most hourly): with two pollers, presses and /godkapat reach either."""
+        now = time.monotonic()
+        if self._conflict_alerted_at is not None and now - self._conflict_alerted_at < CONFLICT_ALERT_EVERY:
+            return
+        self._conflict_alerted_at = now
+        self._reply(self.user_id, (
+            "⚠ DİKKAT: bu bot iki yerde dinleniyor (ör. bilgisayar ve sunucu). Onayla/Reddet düğmeleri ve "
+            "/godkapat ikisinden birine gider; diğerindeki biletler ve god mode bundan etkilenmeyebilir.\n"
+            f"Bu mesajı gönderen: {host_name()}.\n"
+            "Yalnızca birini çalıştırın: bilgisayarda Disable-LocalWatch.ps1 ya da .env'de TELEGRAM_POLLER=false "
+            "(docs/TELEGRAM.md)."
+        ))
 
     def poll_once(self, journal: Journal) -> int:
         """Remove buttons of tickets that stopped waiting, then handle one batch of updates."""
@@ -276,8 +336,9 @@ class TelegramApprovals:
 
     def _on_press(self, query: dict[str, Any], journal: Journal) -> None:
         sender = (query.get("from") or {}).get("id")
-        if sender != self.user_id:
-            self._log(f"Telegram: yetkisiz düğme basımı yok sayıldı (kullanıcı {sender}).")
+        chat = (query.get("message") or {}).get("chat") or {}
+        if sender != self.user_id or chat.get("id", self.user_id) != self.user_id:
+            self._log(f"Telegram: yetkisiz düğme basımı yok sayıldı (kullanıcı {sender}, sohbet {chat.get('id')}).")
             self._answer(query, UNAUTHORIZED)
             return
         action, _, ticket_id = str(query.get("data") or "").partition(":")
@@ -321,11 +382,23 @@ class TelegramApprovals:
         try:
             result = actions.execute(self.cfg, self.live, {"ticket_id": ticket_id}, source="Telegram")
         except actions.ActionError as exc:
+            if exc.extra.get("status") == "unknown":
+                return UNCERTAIN, self._uncertain_text(ticket_id, exc.extra)
             details = exc.extra.get("reasons") or [line for line in exc.extra.get("lines", []) if line.strip()]
             return "Gönderilemedi", "❌ Gönderilemedi:\n" + "\n".join(_bullet(d) for d in (details or [exc.message]))
         except Exception as exc:  # a broker or data failure: report it, never crash the thread
             return "Gönderilemedi", self.api.redact(f"❌ Gönderilemedi:\n- {type(exc).__name__}: {exc}")
         return "Emir gönderildi", self._sent_text(journal, ticket_id, result)
+
+    def _uncertain_text(self, ticket_id: str, result: dict[str, Any]) -> str:
+        """Some or all orders may be live: never "not sent", or the user may place the trade by hand twice."""
+        lines = [f"⚠ {UNCERTAIN}", *(_bullet(line) for line in result.get("lines", []) if line.strip())]
+        lines += [f"  {o['role']} {o['side']} {notify.num(o['qty'])} @ {notify.num(o['price'])} [{o['status']}]"
+                  for o in result.get("orders") or []]
+        lines.append("Emirlerin bir kısmı ya da hepsi borsada olabilir. Elle yeniden işlem AÇMAYIN; önce borsadaki "
+                     "açık emirlere ve pozisyonlara bakın (panel: Pozisyonlar).")
+        lines.append(f"Bilet: {ticket_id}")
+        return "\n".join(lines)
 
     def _sent_text(self, journal: Journal, ticket_id: str, result: dict[str, Any]) -> str:
         head = (result.get("lines") or ["Emir gönderildi"])[0].rstrip(":")
@@ -361,11 +434,11 @@ class TelegramApprovals:
 
     def _on_message(self, message: dict[str, Any], journal: Journal) -> None:
         sender = (message.get("from") or {}).get("id")
-        chat_id = (message.get("chat") or {}).get("id", sender)
-        if sender != self.user_id:
-            self._log(f"Telegram: yetkisiz mesaj yok sayıldı (kullanıcı {sender}).")
-            if chat_id is not None:
-                self._reply(chat_id, UNAUTHORIZED)
+        chat = message.get("chat") or {}
+        chat_id = chat.get("id")
+        if not (sender == self.user_id and chat_id == self.user_id and chat.get("type") == "private"):
+            # No reply: nothing about the account goes to a group, and strangers cannot queue replies.
+            self._log(f"Telegram: yetkisiz mesaj yok sayıldı (kullanıcı {sender}, sohbet {chat_id}).")
             return
         words = str(message.get("text") or "").strip().split()
         command = words[0].split("@", 1)[0].lstrip("/").lower() if words else ""
@@ -379,7 +452,7 @@ class TelegramApprovals:
         self._reply(chat_id, reply)
 
     def status_text(self) -> str:
-        state = panel.build_state(self.cfg, live=self.live)
+        state = panel.build_state(self.cfg, live=self.live, venue=lambda: panel._venue_broker(self.cfg, self.live))
         moment = _now().astimezone(notify.ISTANBUL)
         equity = state["risk"]["equity"]
         lines = [
@@ -402,14 +475,19 @@ class TelegramApprovals:
         lines += [f"  {t['side'].upper()} {t['symbol']} ({t['id']})" for t in awaiting[:5]]
         watch = state["watch"]
         lines.append("İzleme: " + ("çalışıyor" if watch.get("alive") else "durmuş görünüyor"))
+        lines.append(f"Yanıtlayan: {host_name()}")
         return "\n".join(lines)
 
     def _god_off(self) -> str:
-        if not god.load(self.cfg).on:
-            return "God mode zaten kapalı; ajan her işlem için onay bekliyor."
-        actions.god_mode(self.cfg, self.live, {"on": False})
+        where = f"\nYanıtlayan: {host_name()} ({panel.account_info(self.cfg, self.live)['label']})"
+        try:
+            _, was_on = god.switch_off(self.cfg, "kullanıcı kapattı")
+        except filelock.LockBusy:
+            return "God mode kapatılamadı: durum şu an başka bir işlemce güncelleniyor; /godkapat'ı yeniden gönderin." + where
+        if not was_on:
+            return "God mode zaten kapalı; ajan her işlem için onay bekliyor." + where
         return ("God mode kapatıldı. Ajan artık her işlem için onay bekleyecek. Açık pozisyonlar ve stopları "
-                "yerinde kaldı. Yeniden açmak yalnızca bilgisayardaki panelden yapılır.")
+                "yerinde kaldı. Yeniden açmak yalnızca bilgisayardaki panelden yapılır." + where)
 
     # --- Bot API calls ----------------------------------------------------------------------------------------
 

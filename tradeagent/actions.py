@@ -114,6 +114,7 @@ def _preview_body(
     partial = plan_for_ticket(prepared, cfg, broker)
     return {
         "facts": [["Kademeli kâr", _staged_fact(prepared, partial)]],
+        "tp1_price": partial.tp1_price if partial is not None else None,
         "ticket": _ticket_dict(prepared),
         "metrics": {
             "notional": metrics.notional,
@@ -409,7 +410,8 @@ def protect(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
 def _chart_levels(cfg, ticket_id: object) -> dict[str, Any] | None:
     """The price levels the dialog chart draws for a ticket: its orders and, for a scanned ticket, the
     setup's reasoning (swept liquidity, market structure shift, fair value gap). ``None`` when the
-    journal has no such ticket. ``tp1`` is the staged take-profit's first partial exit, when it has one."""
+    journal has no such ticket. ``tp1`` is the staged take-profit's first partial exit, when it has one:
+    for a sent ticket the leg that was placed, until it filled."""
     from tradeagent.explain import _LEVEL_TR
     from tradeagent.risk import liquidation_price
 
@@ -419,6 +421,8 @@ def _chart_levels(cfg, ticket_id: object) -> dict[str, Any] | None:
         if ticket is None:
             return None
         setup = _setup_of(journal, ticket)
+        orders = journal.orders_for(ticket.id)
+        tp1_taken = journal.partial_done(ticket.id) or any(f["kind"] == "tp1" for f in journal.fills_for(ticket.id))
     finally:
         journal.close()
     levels: dict[str, Any] = {
@@ -433,9 +437,14 @@ def _chart_levels(cfg, ticket_id: object) -> dict[str, Any] | None:
             "mss_level": setup.mss_level, "mss_at": int(setup.mss_at.timestamp() * 1000),
             "fvg_top": setup.fvg_top, "fvg_bottom": setup.fvg_bottom,
         })
-    plan = plan_for_ticket(ticket, cfg, None) if ticket.qty > 0 else None
-    if plan is not None:
-        levels["tp1"] = plan.tp1_price
+    placed = [o["price"] for o in orders if o["role"] == "tp1" and o["price"] is not None]
+    if orders:  # sent: only a placed leg that has not filled yet
+        tp1 = placed[0] if placed and not tp1_taken else None
+    else:  # not sent yet (a manual ticket has no quantity before the preview): the price-only plan
+        plan = plan_for_ticket(ticket if ticket.qty > 0 else replace(ticket, qty=1.0), cfg, None)
+        tp1 = plan.tp1_price if plan is not None else None
+    if tp1 is not None:
+        levels["tp1"] = tp1
     return levels
 
 
@@ -463,13 +472,17 @@ def candles(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
 # --- god mode ------------------------------------------------------------------------------------------------
 
 
+GOD_BUSY = "God mode durumu şu an başka bir işlem tarafından güncelleniyor; birkaç saniye sonra tekrar deneyin."
+
+
 def god_mode(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
-    from tradeagent import god
+    from tradeagent import filelock, god
 
     if not body.get("on"):
-        state = god.load(cfg)
-        state = replace(state, on=False, stopped_reason="kullanıcı kapattı")
-        god.save(cfg, state)
+        try:
+            state, _ = god.switch_off(cfg, "kullanıcı kapattı")
+        except filelock.LockBusy:
+            raise ActionError(409, GOD_BUSY) from None
         return {"god": {**state.as_dict()}}
     goal = cfg.goal
     if not goal.enabled:
@@ -482,7 +495,11 @@ def god_mode(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
     state = god.GodState(on=True, account=account, real_money=real_money, start_capital=goal.start_capital,
                          target=goal.target, peak=goal.start_capital, since=datetime.now(UTC).isoformat())
     state = god.update(state, goal.start_capital, cfg.god)
-    god.save(cfg, state)
+    try:
+        with god.locked(cfg):
+            god.save(cfg, state)
+    except filelock.LockBusy:
+        raise ActionError(409, GOD_BUSY) from None
     return {"god": state.as_dict()}
 
 

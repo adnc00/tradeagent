@@ -36,6 +36,7 @@ import pandas as pd
 
 from tradeagent import analog, exits, god, notify, panel, universe
 from tradeagent.explain import explain
+from tradeagent.income import account_realized
 from tradeagent.brokers.base import Broker, BrokerError, OrderResult, OrderStateUnknown
 from tradeagent.brokers.data import DERIVATIVE_EXCHANGES, MarketData, asset_class, market_type
 from tradeagent.brokers.paper import PaperBroker
@@ -180,6 +181,12 @@ def account_brokers(cfg: Config, live_flag: bool) -> list[Broker]:
 # --- journal synchronisation / account state ------------------------------------------------------------
 
 
+_PAPER_CANCEL_TR = {
+    "tp1_first": "fiyat girişe gelmeden ilk kâr hedefine (tp1) ulaştı; emir iptal edildi",
+    "target_first": "fiyat girişe gelmeden hedef 1'e ulaştı; emir iptal edildi",
+}
+
+
 def journal_paper_state(broker: PaperBroker, journal: Journal) -> None:
     """Copy paper fills into the journal and mirror bracket status onto tickets."""
     for fill in broker.fills:
@@ -201,7 +208,8 @@ def journal_paper_state(broker: PaperBroker, journal: Journal) -> None:
                 note=f"kapandı ({bracket.exit_reason}) {num(bracket.exit_price)}, R {num(bracket.r)}",
             )
         else:
-            journal.set_ticket_status(bracket.ticket_id, target, note=f"paper durumu: {bracket.status}")
+            note = _PAPER_CANCEL_TR.get(bracket.exit_reason or "") if target == "canceled" else None
+            journal.set_ticket_status(bracket.ticket_id, target, note=note or f"paper durumu: {bracket.status}")
 
 
 def reconcile_live_tickets(broker: Broker, journal: Journal) -> None:
@@ -303,49 +311,6 @@ def refresh(broker: Broker, journal: Journal) -> None:
         reconcile_live_tickets(broker, journal)
 
 
-# Without a goal start date the venue's income history is read this far back (Binance keeps ~3 months).
-INCOME_LOOKBACK = timedelta(days=90)
-
-
-@dataclass(frozen=True, slots=True)
-class RealizedSummary:
-    """Net realized result of an account: ``net`` = ``realized`` + ``fees`` + ``funding`` (signed).
-
-    ``source`` is ``borsa`` (the venue's income history: every trade on the
-    account, partial and manual closes included) or ``günlük`` (only the
-    agent's closed tickets in the journal, fees already in their P&L).
-    """
-
-    net: float
-    realized: float
-    fees: float
-    funding: float
-    source: str
-
-
-def account_realized(broker: Broker, journal: Journal, since: datetime | None) -> RealizedSummary:
-    """The account's realized P&L since ``since``: from the venue when it can tell, else the journal."""
-    fetch = getattr(broker, "realized_income", None)
-    events = None
-    if fetch is not None:
-        try:
-            events = fetch(since if since is not None else datetime.now(UTC) - INCOME_LOOKBACK)
-        except BrokerError as exc:
-            print(f"Uyarı: {exc} Ajanın günlüğündeki kapanışlar kullanılıyor.")
-            events = None
-    if events is None:
-        pnl = journal.realized_pnl(broker.name, since)
-        return RealizedSummary(net=pnl, realized=pnl, fees=0.0, funding=0.0, source="günlük")
-    totals = {"realized": 0.0, "fee": 0.0, "funding": 0.0}
-    for event in events:
-        if event.kind in totals:
-            totals[event.kind] += event.amount
-    return RealizedSummary(
-        net=sum(totals.values()), realized=totals["realized"], fees=totals["fee"], funding=totals["funding"],
-        source="borsa",
-    )
-
-
 def sizing_equity(broker: Broker, journal: Journal, goal, real_equity: float) -> tuple[float, str]:
     """(equity used for sizing and limits, snapshot key). A goal turns a remote account into a
     virtual one: start capital plus the account's net realized P&L since its start, capped by
@@ -404,9 +369,12 @@ def current_price(broker: Broker, cfg: Config, symbol: str) -> float | None:
         return None
 
 
-def stale_split(ticket: OrderTicket, price: float | None, cfg: Config, now: datetime) -> tuple[list[str], list[str]]:
-    """(hard, soft): hard = the order itself would be broken (price already through the stop);
-    soft = the ticket may be stale (target reached, moved past entry, old, price unknown)."""
+def stale_split(
+    ticket: OrderTicket, price: float | None, cfg: Config, now: datetime, *, tp1: float | None = None
+) -> tuple[list[str], list[str]]:
+    """(hard, soft): hard = the order itself would be broken (price already through the stop, or past
+    ``tp1``, the staged take-profit's first exit the broker would place); soft = the ticket may be
+    stale (target reached, moved past entry, old, price unknown)."""
     hard: list[str] = []
     reasons: list[str] = []
     limits = cfg.execution
@@ -419,6 +387,13 @@ def stale_split(ticket: OrderTicket, price: float | None, cfg: Config, now: date
             hard.append(f"Fiyat ({num(price)}) stop seviyesini ({num(ticket.stop)}) zaten geçmiş; kurulum bozuldu.")
         elif target is not None and (price - target) * sign >= 0:
             reasons.append(f"Fiyat ({num(price)}) hedef 1'e ({num(target)}) zaten ulaşmış; fırsat kaçtı.")
+        elif tp1 is not None and (price - tp1) * sign >= 0:
+            # The reduce-only tp1 leg would trigger at once (Binance -2021), and an entry whose tp1 is reached
+            # before it fills is cancelled anyway: the trade cannot be sent as planned.
+            hard.append(
+                f"Fiyat ({num(price)}) ilk kâr hedefini (tp1 {num(tp1)}) zaten geçmiş; kademeli kâr emri hemen "
+                "tetiklenir, bilet gönderilmez. Fiyat geri gelirse yeniden tarayın."
+            )
         else:
             # A limit entry may rest while price is on the target side (waiting for the pullback).
             # Only a move through the entry towards the stop makes the ticket stale.
@@ -438,10 +413,25 @@ def stale_split(ticket: OrderTicket, price: float | None, cfg: Config, now: date
     return hard, reasons
 
 
-def stale_reasons(ticket: OrderTicket, price: float | None, cfg: Config, now: datetime) -> list[str]:
+def stale_reasons(
+    ticket: OrderTicket, price: float | None, cfg: Config, now: datetime, *, tp1: float | None = None
+) -> list[str]:
     """Why a ticket is too old or the market has moved away from it (hard and soft together)."""
-    hard, soft = stale_split(ticket, price, cfg, now)
+    hard, soft = stale_split(ticket, price, cfg, now, tp1=tp1)
     return hard + soft
+
+
+def placed_tp1(broker: Broker, ticket: OrderTicket) -> float | None:
+    """The ``tp1`` price ``broker`` would place for ``ticket``; ``None`` for a single take-profit, a
+    broker without staged exits, or when the venue cannot be asked."""
+    planner = getattr(broker, "partial_plan", None)
+    if planner is None:
+        return None
+    try:
+        plan = planner(ticket)
+    except Exception:  # no plan known: the venue checks the legs itself
+        return None
+    return plan.tp1_price if plan is not None else None
 
 
 # Rules that make an order impossible or nonsensical: they block even the user's own trade.
@@ -470,7 +460,9 @@ def prepare_ticket(
     reasons = [v.message for v in check_ticket(prepared, state, cfg.risk)]
     if not reasons:
         reasons.extend(broker.venue_problems(prepared))
-    reasons.extend(stale_reasons(prepared, current_price(broker, cfg, prepared.symbol), cfg, datetime.now(UTC)))
+    reasons.extend(stale_reasons(
+        prepared, current_price(broker, cfg, prepared.symbol), cfg, datetime.now(UTC), tp1=placed_tp1(broker, prepared)
+    ))
     return prepared, state, reasons
 
 
@@ -495,7 +487,9 @@ def prepare_user_ticket(
     warnings = [v.message for v in violations if v.code not in HARD_RULES]
     if not blocking:
         blocking.extend(broker.venue_problems(prepared))
-    hard, soft = stale_split(prepared, current_price(broker, cfg, prepared.symbol), cfg, datetime.now(UTC))
+    hard, soft = stale_split(
+        prepared, current_price(broker, cfg, prepared.symbol), cfg, datetime.now(UTC), tp1=placed_tp1(broker, prepared)
+    )
     return prepared, state, blocking + hard, warnings + soft
 
 
@@ -503,10 +497,12 @@ def recheck_after_confirmation(
     ticket: OrderTicket, broker: Broker, journal: Journal, cfg: Config, *, quick: bool = False, user: bool = False
 ) -> list[str]:
     """Risk engine and stale-ticket guard on exactly the confirmed ticket, with fresh account state.
-    For a ``user`` trade only the hard rules and a price already through the stop block."""
+    For a ``user`` trade only the hard rules and a price already through the stop (or past tp1) block."""
     state = account_state(broker, journal, exclude=ticket.id, goal=cfg.goal, quick=quick)
     violations = check_ticket(ticket, state, cfg.risk)
-    hard, soft = stale_split(ticket, current_price(broker, cfg, ticket.symbol), cfg, datetime.now(UTC))
+    hard, soft = stale_split(
+        ticket, current_price(broker, cfg, ticket.symbol), cfg, datetime.now(UTC), tp1=placed_tp1(broker, ticket)
+    )
     if user:
         return [v.message for v in violations if v.code in HARD_RULES] + hard
     return [v.message for v in violations] + hard + soft
@@ -1237,8 +1233,9 @@ def cmd_risk_calc(args: argparse.Namespace, cfg: Config) -> int:
 
 WAKE_DELAY_SECONDS = 20
 _sleep = time.sleep
-# One sender at a time inside this process: the watch cycle's unattended sends and the Telegram
-# approval thread (``telegram_bot``). Across processes the journal's atomic claim does the same job.
+# One sender at a time inside this process: the watch cycle's unattended sends and orphan cleanup, and the
+# Telegram approval thread (``telegram_bot``). Across processes the journal's atomic claim does the same job
+# (and ``clean_orphans`` skips the symbols the journal shows in flight).
 SEND_LOCK = threading.Lock()
 
 
@@ -1265,11 +1262,20 @@ def auto_problems(cfg: Config, symbols: list[str], live_flag: bool) -> list[str]
     return problems
 
 
+def god_active(cfg: Config, broker: Broker) -> bool:
+    """God mode is on (read from the file now) for this broker's account."""
+    state = god.load(cfg)
+    return state.on and state.account in (None, broker.name)
+
+
 def submit_unattended(
     ticket_id: str, broker: Broker, journal: Journal, cfg: Config, mode: str = "paper", *, god_mode: bool = False
 ) -> SendOutcome:
     """Send a ticket without asking. Without god mode: only on a demo/paper broker, with every risk and
-    stale check. In god mode (switched on in the panel): on any account, with the hard rules only."""
+    stale check. In god mode (switched on in the panel): on any account, with the hard rules only.
+
+    In god mode the switch is read again right before sending: switched off meanwhile (``/godkapat``,
+    the panel) the outcome is ``god-off``, nothing is sent and the ticket waits for approval."""
     if god_mode:
         ticket = journal.get_ticket(ticket_id)
         if ticket is None or ticket.status != "new":
@@ -1278,6 +1284,9 @@ def submit_unattended(
         if reasons:
             journal.add_ticket_note(ticket.id, "god mode gönderim reddi: " + " | ".join(reasons))
             return SendOutcome("rejected", EXIT_REJECTED, ["God mode gönderemedi:", *(f"  - {r}" for r in reasons)],
+                               ticket=prepared, equity=state.equity)
+        if not god_active(cfg, broker):
+            return SendOutcome("god-off", EXIT_ABORTED, ["God mode kapatıldı; bilet onaysız GÖNDERİLMEDİ, onay bekleyecek."],
                                ticket=prepared, equity=state.equity)
         journal.add_ticket_note(ticket.id, f"god mode: onaysız gönderim ({broker.name}, {broker.environment})"
                                 + (f"; göz ardı edilen uyarılar: {' | '.join(warnings)}" if warnings else ""))
@@ -1313,12 +1322,14 @@ def _order_lines(orders: list[OrderResult]) -> list[str]:
     return [f"  {o.role} {o.side} {num(o.qty)} @ {num(o.price)} [{o.status}]" for o in orders]
 
 
-def _target_touched(ticket: OrderTicket, since: datetime, data) -> bool:
-    """Whether price reached target 1 after ``since`` (1m candles that opened after the order was
-    sent, so price action from before the entry existed never counts); unknown data counts as no."""
-    target = ticket.take_profit
-    if target is None:
+def _target_touched(ticket: OrderTicket, since: datetime, data, tp1: float | None = None) -> bool:
+    """Whether price reached target 1, or the nearer ``tp1`` of a staged take-profit, after ``since``
+    (1m candles that opened after the order was sent, so price action from before the entry existed
+    never counts); unknown data counts as no."""
+    levels = [level for level in (ticket.take_profit, tp1) if level is not None]
+    if not levels:
         return False
+    target = min(levels) if ticket.side.value == "long" else max(levels)
     try:
         candles = data.get_ohlcv(ticket.symbol, "1m", 1000)
     except Exception:
@@ -1332,7 +1343,7 @@ def _target_touched(ticket: OrderTicket, since: datetime, data) -> bool:
 
 
 def expire_entries(broker: Broker, journal: Journal, cfg: Config, data, now: datetime) -> list[tuple[str, str]]:
-    """Cancel sent-but-unfilled entries that are too old or whose target was reached first."""
+    """Cancel sent-but-unfilled entries that are too old or whose target (or tp1) was reached first."""
     expired: list[tuple[str, str]] = []
     limit = timedelta(minutes=cfg.execution.entry_expiry_minutes)
     for ticket in journal.open_tickets(broker.name):
@@ -1342,10 +1353,14 @@ def expire_entries(broker: Broker, journal: Journal, cfg: Config, data, now: dat
         submitted = datetime.fromisoformat(row["submitted_at"]) if row.get("submitted_at") else None
         if submitted is None:
             continue
+        # A tp1 leg rests on the venue before the entry: touched first, it triggers with no position and
+        # is used up, so the entry would later fill with only part of the quantity under a take-profit.
+        tp1 = next((o["price"] for o in journal.orders_for(ticket.id) if o["role"] == "tp1" and o["price"]), None)
         if now - submitted >= limit:
             reason = f"giriş {cfg.execution.entry_expiry_minutes} dk içinde dolmadı; emir iptal edildi"
-        elif _target_touched(ticket, submitted, data):
-            reason = "fiyat girişe gelmeden hedef 1'e ulaştı; emir iptal edildi"
+        elif _target_touched(ticket, submitted, data, tp1):
+            level = "hedef 1'e" if tp1 is None else "ilk kâr hedefine (tp1)"  # tp1 always lies before target 1
+            reason = f"fiyat girişe gelmeden {level} ulaştı; emir iptal edildi"
         else:
             continue
         outcome = broker.cancel_entry(ticket)
@@ -1411,7 +1426,10 @@ def _handle_partial(
     raw_level = exits.breakeven_price(ticket, ticket.fee_rate)
     _, level, _ = broker.normalize_prices(symbol, ticket.side, ticket.entry, raw_level, [])  # rounded toward profit
     stops = [o.price for o in broker.get_open_orders(symbol) if o.role == "stop" and o.price is not None]
-    if stops and all((stop - level) * sign >= 0 for stop in stops):  # never loosen a stop the user already raised
+    # Never loosen a stop the user already raised: the move cancels every stop, so the best one decides
+    # (an old stop whose cancel failed may still sit next to it).
+    best = (max(stops) if sign > 0 else min(stops)) if stops else None
+    if best is not None and (best - level) * sign >= 0:
         if journal.mark_partial(ticket.id, f"kısmi kâr alındı: {taken}; stop zaten girişte ya da daha iyi"):
             _send(channels, notify.Alert(
                 title, f"{head}\nStop zaten girişte ya da daha iyi bir yerde; kalan pozisyon zarar etmez.",
@@ -1449,28 +1467,65 @@ _GOD_STOP_TR = {
 }
 
 
+def _god_reading(cfg: Config, broker: Broker, journal: Journal) -> tuple[float, str]:
+    """(allocated equity, where its realized part comes from: ``borsa`` or ``günlük``)."""
+    goal = cfg.goal
+    summary = account_realized(broker, journal, goal.since_moment())
+    unrealized = sum(float(p.unrealized_pnl or 0.0) for p in broker.get_positions())
+    return goal.start_capital + summary.net + unrealized, summary.source
+
+
+def clean_orphans(broker: Broker, journal: Journal) -> None:
+    """Cancel protective orders left on symbols without a position. Under ``SEND_LOCK`` (the Telegram
+    approval thread), and never on a symbol whose ticket is being or was just sent: its stop and take-profit
+    go out before the entry, so for a moment they look like orphans (the panel sends from another process)."""
+    cleaner = getattr(broker, "cancel_orphans", None)
+    if cleaner is None:
+        return
+    try:
+        with SEND_LOCK:
+            cleaned = cleaner(busy=journal.symbols_in_flight)
+    except Exception as exc:  # housekeeping only
+        print(f"Uyarı: artık emir temizliği yapılamadı ({exc}).")
+        return
+    for symbol in cleaned:
+        print(f"  {symbol}: pozisyonu kalmayan koruyucu emirler iptal edildi")
+
+
 def god_equity(cfg: Config, broker: Broker, journal: Journal) -> float:
     """Allocated equity: start capital + the account's net realized P&L since the start + open positions' P&L."""
-    goal = cfg.goal
-    realized = account_realized(broker, journal, goal.since_moment()).net
-    unrealized = sum(float(p.unrealized_pnl or 0.0) for p in broker.get_positions())
-    return goal.start_capital + realized + unrealized
+    return _god_reading(cfg, broker, journal)[0]
 
 
 def god_check(cfg: Config, broker: Broker, journal: Journal, channels: list) -> str | None:
-    """Move the floor; at the floor (or the stretch target) close everything and switch god mode off."""
-    state = god.load(cfg)
-    if not state.on or (state.account and state.account != broker.name):
+    """Move the floor; at the floor (or the stretch target) close everything and switch god mode off.
+
+    Peak and floor only compare readings from one P&L source: when the source changes
+    (the venue history became readable, or the goal start left its reach) they are
+    started afresh from the new reading and nothing is decided on that wake.
+
+    The account is read outside the lock (it takes seconds); the state is then re-read under the lock and
+    left alone if the user switched god mode off (or started a new session) meanwhile.
+    """
+    seen = god.load(cfg)
+    if not seen.on or (seen.account and seen.account != broker.name):
         return None
-    equity = god_equity(cfg, broker, journal)
-    state = god.update(state, equity, cfg.god)
-    decision = god.verdict(state, equity, cfg.god)
+    equity, source = _god_reading(cfg, broker, journal)
+    with god.locked(cfg):
+        state = god.load(cfg)
+        if not state.on or state.since != seen.since:
+            return None
+        if state.source is not None and state.source != source:
+            god.save(cfg, god.rebase(state, equity, cfg.god, source))
+            print(f"God mode: kâr/zarar kaynağı değişti ({state.source} → {source}); zirve ve taban yeniden kuruldu.")
+            return None
+        state = replace(god.update(state, equity, cfg.god), source=source)
+        decision = god.verdict(state, equity, cfg.god)
+        reason = _GOD_STOP_TR[decision] if decision is not None else None
+        god.save(cfg, state if decision is None else replace(state, on=False, stopped_reason=reason))
     if decision is None:
-        god.save(cfg, state)
         return None
     problems = _kill_broker(broker, journal, not getattr(broker, "is_demo", False))
-    reason = _GOD_STOP_TR[decision]
-    god.save(cfg, replace(state, on=False, stopped_reason=reason))
     body = (
         f"Neden: {reason}.\nSermaye: {money(equity)} USDT (taban {money(state.floor)}, zirve {money(state.peak)}).\n"
         "Tüm pozisyonlar kapatıldı, emirler iptal edildi; ajan artık onay bekleyecek."
@@ -1553,7 +1608,11 @@ def start_telegram_approvals(cfg: Config, live_flag: bool):
     if approver is None:
         return None
     bot = telegram_bot.TelegramApprovals(cfg, live_flag, *approver)
-    bot.start()
+    try:
+        bot.start()
+    except telegram_bot.PollerBusy as exc:
+        print(f"Uyarı: {exc}")
+        return None
     return bot
 
 
@@ -1587,13 +1646,7 @@ def watch_cycle(args: argparse.Namespace, cfg: Config, journal: Journal, channel
         manage_partials(broker, journal, cfg, channels)
         record_equity(broker, journal, cfg.goal)
         god_check(cfg, broker, journal, channels)
-        cleaner = getattr(broker, "cancel_orphans", None)
-        if cleaner is not None:
-            try:
-                for symbol in cleaner():
-                    print(f"  {symbol}: pozisyonu kalmayan koruyucu emirler iptal edildi")
-            except Exception as exc:  # housekeeping only
-                print(f"Uyarı: artık emir temizliği yapılamadı ({exc}).")
+        clean_orphans(broker, journal)
         for ticket_id in backfill_results(broker, journal):
             print(f"  [{ticket_id}] sonuç borsa işlemlerinden kaydedildi")
     brokers.setdefault("paper", paper_broker(cfg))
@@ -1636,11 +1689,13 @@ def offer_ticket(
     live: bool, details: dict,
 ) -> None:
     """A fresh ``new`` ticket (ICT or analog): send it unattended (demo-auto / god mode) or alert it for approval."""
-    god_state = god.load(cfg)
-    god_on = god_state.on and (god_state.account in (None, broker.name))
-    if args.demo_auto or god_on:
+    god_on, outcome = False, None
+    if args.demo_auto or god_active(cfg, broker):
         with SEND_LOCK:
-            outcome = submit_unattended(current.id, broker, journal, cfg, "live" if live else "paper", god_mode=god_on)
+            god_on = god_active(cfg, broker)  # again: /godkapat or the panel may have switched it off meanwhile
+            if args.demo_auto or god_on:
+                outcome = submit_unattended(current.id, broker, journal, cfg, "live" if live else "paper", god_mode=god_on)
+    if outcome is not None and outcome.status != "god-off":  # god-off: the ticket goes to approval below
         if outcome.status == "rejected":
             for line in outcome.lines:
                 print(line)
@@ -1657,7 +1712,8 @@ def offer_ticket(
                 outcome.ticket,
                 equity=outcome.equity or 0.0,
                 headline="god mode: otomatik gönderildi" if god_on else "demo hesapta otomatik gönderildi",
-                action="\n".join(
+                action="
+".join(
                     [f"Hesap: {broker.name} ({broker.environment})", "Gönderilen emirler:", *_order_lines(outcome.orders),
                      f"Giriş {cfg.execution.entry_expiry_minutes} dk içinde dolmazsa ya da fiyat önce hedefe giderse emir iptal edilir.",
                      "Hepsini kapatmak için: tradeagent kill" + (" --live" if live else "")]
@@ -1667,10 +1723,13 @@ def offer_ticket(
         else:
             alert = notify.Alert(
                 f"DİKKAT {current.symbol} - otomatik emir sorunu ({outcome.status})",
-                "\n".join([*outcome.lines, *_order_lines(outcome.orders), f"Bilet: {current.id}"]),
+                "
+".join([*outcome.lines, *_order_lines(outcome.orders), f"Bilet: {current.id}"]),
             )
         _send(channels, alert)
         return
+    if outcome is not None:
+        print(f"  [{current.id}] {outcome.lines[0]}")
     prepared, state, reasons = prepare_ticket(current, broker, journal, cfg)
     if reasons:
         print(f"  [{current.id}] şu an onaya uygun değil:")
@@ -1771,9 +1830,12 @@ def cmd_watch(args: argparse.Namespace, cfg: Config) -> int:
         buttons_line = "kapalı"
     elif args.once or args.no_telegram_bot:
         buttons_line = "açık; düğmeleri ayrı çalışan 'telegram-bot' komutu dinler"
+    elif not notify.telegram_poller_enabled():
+        buttons_line = "açık; bu bilgisayar dinlemiyor (TELEGRAM_POLLER=false: sunucu ya da başka bir makine dinler)"
     else:
         approvals = start_telegram_approvals(cfg, args.live)
-        buttons_line = "açık; bu bilgisayar dinliyor" if approvals is not None else "kapalı"
+        buttons_line = (f"açık; bu makine dinliyor ({telegram_bot.host_name()})" if approvals is not None
+                        else "açık; ama bu klasörü başka bir süreç zaten dinliyor, ikinci dinleyici başlatılmadı")
     _send(
         channels,
         notify.Alert(
@@ -2014,17 +2076,27 @@ def cmd_telegram_bot(args: argparse.Namespace, cfg: Config) -> int:
     if not notify.telegram_approvals_enabled():
         print("TELEGRAM_APPROVALS kapalı (.env); onay botu çalıştırılmadı.")
         return EXIT_ABORTED
+    if not notify.telegram_poller_enabled():
+        print("TELEGRAM_POLLER kapalı: bu makine botu dinlemiyor (sunucu dinler); onay botu çalıştırılmadı.")
+        return EXIT_ABORTED
     user = telegram_bot.private_user_id(chat_id)
     if user is None:
         print("TELEGRAM_CHAT_ID kendi özel sohbetinizin numarası (pozitif sayı) olmalı; grup sohbetinden onay verilemez.")
         return EXIT_REJECTED
     bot = telegram_bot.TelegramApprovals(cfg, args.live, token, user)
-    print(f"Telegram onay botu çalışıyor. İşlemler: {panel.account_info(cfg, args.live)['label']}.")
+    try:
+        bot.claim()
+    except telegram_bot.PollerBusy as exc:
+        print(exc)
+        return EXIT_ABORTED
+    print(f"Telegram onay botu çalışıyor ({telegram_bot.host_name()}). İşlemler: {panel.account_info(cfg, args.live)['label']}.")
     print("Bu botu yalnızca bir yerde çalıştırın (watch de dinliyorsa: watch --no-telegram-bot). Durdurmak için Ctrl+C.")
     try:
         bot.run()
     except KeyboardInterrupt:
         print("Telegram onay botu durduruldu.")
+    finally:
+        bot.release()
     return EXIT_OK
 
 

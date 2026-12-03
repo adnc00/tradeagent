@@ -1,12 +1,12 @@
 """Account-level realized P&L from the venue's income history, and the panel's step-by-step goal view."""
 
+import itertools
 from datetime import UTC, datetime, timedelta
 
 import ccxt
 import pytest
 
 from tradeagent import cli, panel
-from tradeagent.brokers import ccxt_broker
 from tradeagent.brokers.base import Balance, Broker, BrokerError, IncomeEvent, Position
 from tradeagent.config import load_config
 from tradeagent.journal import Journal
@@ -25,9 +25,12 @@ def ms(moment: datetime) -> int:
     return int(moment.timestamp() * 1000)
 
 
-def row(kind, amount, moment, symbol="BTCUSDT", trade="", asset="USDT"):
+_TRAN_IDS = itertools.count(1000)
+
+
+def row(kind, amount, moment, symbol="BTCUSDT", trade="", asset="USDT", tran=None):
     return {"symbol": symbol, "incomeType": kind, "income": str(amount), "asset": asset, "info": "",
-            "time": ms(moment), "tranId": 1, "tradeId": trade}
+            "time": ms(moment), "tranId": next(_TRAN_IDS) if tran is None else tran, "tradeId": trade}
 
 
 class IncomeExchange(FakeExchange):
@@ -57,15 +60,15 @@ class IncomeExchange(FakeExchange):
 
 def test_income_rows_are_mapped_to_events():
     fake = IncomeExchange([
-        row("REALIZED_PNL", 60.12, START + timedelta(hours=1), trade="7"),
-        row("COMMISSION", -0.84, START + timedelta(hours=1), trade="7"),
-        row("FUNDING_FEE", -0.05, START + timedelta(hours=2), symbol="ETHUSDT"),
+        row("REALIZED_PNL", 60.12, START + timedelta(hours=1), trade="7", tran=1),
+        row("COMMISSION", -0.84, START + timedelta(hours=1), trade="7", tran=2),
+        row("FUNDING_FEE", -0.05, START + timedelta(hours=2), symbol="ETHUSDT", tran=3),
     ])
     events = broker_with(fake).realized_income(START)
     assert events == [
-        IncomeEvent(START + timedelta(hours=1), BTC, "realized", 60.12, "7", "USDT"),
-        IncomeEvent(START + timedelta(hours=1), BTC, "fee", -0.84, "7", "USDT"),
-        IncomeEvent(START + timedelta(hours=2), ETH, "funding", -0.05, None, "USDT"),
+        IncomeEvent(START + timedelta(hours=1), BTC, "realized", 60.12, "7", "USDT", "1"),
+        IncomeEvent(START + timedelta(hours=1), BTC, "fee", -0.84, "7", "USDT", "2"),
+        IncomeEvent(START + timedelta(hours=2), ETH, "funding", -0.05, None, "USDT", "3"),
     ]
     assert events[0].time.tzinfo is not None
     assert fake.income_calls[0] == {"startTime": ms(START), "limit": 1000}
@@ -75,11 +78,17 @@ def test_transfers_deposits_and_other_assets_are_not_pnl():
     fake = IncomeExchange([
         row("TRANSFER", 5000, START + timedelta(minutes=1), symbol=""),
         row("WELCOME_BONUS", 10, START + timedelta(minutes=2), symbol=""),
-        row("COMMISSION", -0.01, START + timedelta(minutes=3), asset="BNB"),
+        row("REALIZED_PNL", 2.0, START + timedelta(minutes=3), trade="8", asset="USDC"),
         row("REALIZED_PNL", -3.5, START + timedelta(minutes=4), trade="9"),
     ])
     events = broker_with(fake).realized_income(START)
     assert [(e.kind, e.amount) for e in events] == [("realized", -3.5)]
+
+
+def test_bnb_commissions_are_kept_not_dropped():
+    fake = IncomeExchange([row("COMMISSION", -0.01, START + timedelta(minutes=3), asset="BNB")])
+    (fee,) = broker_with(fake).realized_income(START)  # the fake's ticker says 100
+    assert (fee.kind, fee.asset, fee.approx) == ("fee", "BNB", True) and fee.amount == pytest.approx(-1.0)
 
 
 def test_income_history_is_paged():
@@ -89,23 +98,8 @@ def test_income_history_is_paged():
     broker._INCOME_PAGE = 2
     events = broker.realized_income(START)
     assert [e.trade_id for e in events] == ["0", "1", "2", "3", "4"]
-    starts = [c["startTime"] for c in fake.income_calls]
-    assert starts == [ms(START), ms(START + timedelta(seconds=1)) + 1, ms(START + timedelta(seconds=3)) + 1]
-
-
-def test_income_is_cached_for_a_short_while(monkeypatch):
-    clock = [1000.0]
-    monkeypatch.setattr(ccxt_broker.time, "monotonic", lambda: clock[0])
-    fake = IncomeExchange([row("REALIZED_PNL", 1.0, START + timedelta(minutes=1), trade="1")])
-    broker = broker_with(fake)
-    broker.realized_income(START)
-    broker.realized_income(START)
-    assert len(fake.income_calls) == 1
-    broker.realized_income(START + timedelta(hours=1))  # another start: its own query
-    assert len(fake.income_calls) == 2
-    clock[0] += 31.0
-    broker.realized_income(START)
-    assert len(fake.income_calls) == 3
+    starts = [c["startTime"] for c in fake.income_calls]  # each page restarts at the last row's millisecond
+    assert starts == [ms(START + timedelta(seconds=i)) for i in range(5)]
 
 
 def test_income_errors_become_broker_errors():
@@ -170,8 +164,9 @@ class VenueBroker(Broker):
         return "open"
 
 
-def ev(minutes, kind, amount, symbol=BTC, trade=None):
-    return IncomeEvent(START + timedelta(minutes=minutes), symbol, kind, amount, trade, "USDT")
+def ev(minutes, kind, amount, symbol=BTC, trade=None, tran=None):
+    return IncomeEvent(START + timedelta(minutes=minutes), symbol, kind, amount, trade, "USDT",
+                       str(tran) if tran is not None else None)
 
 
 # A manual half close on Binance (+60.12, fee -0.84), an opening fee and a funding payment.
@@ -220,7 +215,7 @@ def test_account_realized_falls_back_to_the_journal(tmp_path, broker):
     assert summary.fees == 0.0 and summary.funding == 0.0
 
 
-def test_account_realized_without_a_start_looks_back_a_limited_time(tmp_path):
+def test_account_realized_first_reads_what_the_venue_keeps(tmp_path):
     journal = Journal(tmp_path / "j.sqlite")
     broker = VenueBroker([])
     try:
@@ -228,7 +223,7 @@ def test_account_realized_without_a_start_looks_back_a_limited_time(tmp_path):
     finally:
         journal.close()
     (since,) = broker.since
-    assert timedelta(days=89) < datetime.now(UTC) - since < timedelta(days=91)
+    assert timedelta(days=88) < datetime.now(UTC) - since < timedelta(days=90)
 
 
 def test_sizing_counts_a_manual_partial_close(tmp_path):
@@ -300,11 +295,12 @@ def test_panel_realized_block_labels_origin_and_partial_closes(tmp_path):
     assert [(c["symbol"], c["origin"], c["partial"]) for c in closes] == [
         (ETH, "panel", True), (BTC, "borsa", False), (BTC, "ajan", False), (BTC, "ajan", True),
     ]
-    assert [c["pnl"] for c in closes] == pytest.approx([4.9, -10.2, 19.5, 39.5])
+    # each close carries its position's opening commission
+    assert [c["pnl"] for c in closes] == pytest.approx([4.8, -10.3, 19.5, 39.3])
     steps = block["steps"]
     assert (steps["start"], steps["target"]) == (100.0, 1000.0)
     assert (steps["closes"], steps["wins"], steps["losses"]) == (4, 3, 1)
-    assert steps["avg_win"] == pytest.approx((39.5 + 19.5 + 4.9) / 3) and steps["avg_loss"] == pytest.approx(-10.2)
+    assert steps["avg_win"] == pytest.approx((39.3 + 19.5 + 4.8) / 3) and steps["avg_loss"] == pytest.approx(-10.3)
     equities = [p["equity"] for p in steps["points"]]
     # start, after each close (all income up to then counted), and the funding after the last close
     assert equities == pytest.approx([100.0, 139.3, 158.8, 148.5, 153.3, 152.9])
@@ -361,4 +357,4 @@ def test_panel_without_goal_still_lists_closes(tmp_path):
     block = panel.build_state(cfg, START + timedelta(hours=3), live=True,
                               venue=lambda: VenueBroker(MANUAL_HALF_CLOSE))["realized"]
     assert block["steps"]["start"] == 0.0 and block["steps"]["target"] is None
-    assert [c["pnl"] for c in block["closes"]] == pytest.approx([59.28])
+    assert [c["pnl"] for c in block["closes"]] == pytest.approx([58.78])

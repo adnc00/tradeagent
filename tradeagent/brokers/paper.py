@@ -19,6 +19,9 @@ Fill model (deliberately conservative):
   of ``trail_pct`` % back from the peak closes the whole position (at the level, or
   at the open when price gapped through it). Per candle the stop is checked first,
   then the trailing level, then the target; the peak then moves with that candle.
+* A pending entry is cancelled when a candle reaches ``tp1`` (or the target
+  without a staged plan) before the entry was touched, like ``expire_entries``
+  does on the venue, where a ``tp1`` leg touched first is used up.
 
 The paper account holds one currency-agnostic equity number; there is no FX
 conversion between symbols quoted in different currencies.
@@ -39,7 +42,7 @@ from typing import Any, Protocol
 import pandas as pd
 
 from tradeagent.brokers.base import Balance, Broker, BrokerError, Fill, OrderResult, Position
-from tradeagent.exits import PartialSettings, partial_plan, trail_problem
+from tradeagent.exits import PartialPlan, PartialSettings, partial_plan, trail_problem
 from tradeagent.models import Candle, OrderTicket, Side
 from tradeagent.risk import is_positive, ticket_risk_amount
 
@@ -365,6 +368,14 @@ class PaperBroker(Broker):
 
     # --- order entry -----------------------------------------------------------------------
 
+    def partial_plan(self, ticket: OrderTicket) -> PartialPlan | None:
+        """The staged take-profit this simulator uses for ``ticket`` (``None``: a single take-profit)."""
+        if self._partial_exit is None:
+            return None
+        return partial_plan(
+            ticket, self._partial_exit, lambda qty: self.normalize_qty(ticket.symbol, qty), 0.0, float(ticket.fee_rate)
+        )
+
     def place_bracket(self, ticket: OrderTicket) -> list[OrderResult]:
         stop, take_profit = ticket.stop, ticket.take_profit
         if stop is None or not is_positive(stop):
@@ -400,13 +411,10 @@ class PaperBroker(Broker):
             trail_pct=ticket.trail_pct,
             trail_activation=ticket.trail_activation,
         )
-        if self._partial_exit is not None:
-            plan = partial_plan(
-                ticket, self._partial_exit, lambda qty: self.normalize_qty(ticket.symbol, qty), 0.0, float(ticket.fee_rate)
-            )
-            if plan is not None:
-                bracket.tp1, bracket.qty1 = plan.tp1_price, plan.qty1
-                bracket.breakeven = plan.breakeven_price if plan.move_stop else None
+        plan = self.partial_plan(ticket)
+        if plan is not None:
+            bracket.tp1, bracket.qty1 = plan.tp1_price, plan.qty1
+            bracket.breakeven = plan.breakeven_price if plan.move_stop else None
         with self._transaction():
             self._brackets.append(bracket)
         return [
@@ -553,6 +561,10 @@ class PaperBroker(Broker):
             if b.status == "pending":
                 touched = candle.low <= b.entry if long else candle.high >= b.entry
                 if not touched:
+                    first = b.tp1 if b.tp1 is not None else b.take_profit  # tp1 lies before the target
+                    if (candle.high >= first) if long else (candle.low <= first):
+                        b.status, b.closed_at = "canceled", candle.ts
+                        b.exit_reason = "tp1_first" if b.tp1 is not None else "target_first"
                     continue
                 price = min(b.entry, candle.open) if long else max(b.entry, candle.open)
                 fills.append(self._fill_entry(b, price, candle.ts))

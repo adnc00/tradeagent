@@ -130,13 +130,23 @@ powershell -ExecutionPolicy Bypass -File .\scripts\Disable-LocalWatch.ps1
 
 Bu, Görev Zamanlayıcı'daki `tradeagent-watch` görevini durdurur ve kapatır (silmez; geri açmak için `-Enable`). Açık bir yerel panel penceresi varsa onu da kapatın.
 
+Bilgisayarın Telegram botunu bir daha dinlememesi için (ör. elle bir `watch` başlatırsanız ya da görev yeniden açılırsa) bilgisayardaki `.env` dosyasına şu satırı da ekleyin:
+
+```
+TELEGRAM_POLLER=false
+```
+
+Bu satır sunucuya kopyalansa da sunucu botu dinlemeye devam eder (servis dosyası `TELEGRAM_POLLER=true` der). Bot yine de iki yerde dinlenirse Telegram'a `⚠ DİKKAT: bu bot iki yerde dinleniyor` mesajı gelir; `/durum` cevabının sonundaki `Yanıtlayan:` satırı hangi makinenin cevap verdiğini gösterir. Ayrıntılar: [docs/TELEGRAM.md](TELEGRAM.md), 7. adım.
+
 ## 8. Ayarları ve işlem geçmişini sunucuya taşımak
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\Send-ToServer.ps1 -Server SUNUCU_IP
 ```
 
-Betik şunları yükler: `config.yaml`, `.env` (API anahtarları, Telegram) ve `data\` klasöründeki işlem geçmişi (`journal.sqlite`) ile durum dosyaları (god mode, paper hesap, panel bildirimleri). Dosyalar GitHub'a hiç gitmez; şifreli SSH bağlantısıyla doğrudan sunucuya kopyalanır. Sunucuda sahibi `tradeagent` kullanıcısı olur ve yalnızca o okuyabilir (izin 600). Son olarak servisler başlar ve durumları ekrana yazılır: iki serviste de `active (running)` görmelisiniz.
+Betik şunları yükler: `config.yaml`, `.env` (API anahtarları, Telegram) ve `data\` klasöründeki işlem geçmişi (`journal.sqlite`) ile durum dosyaları (god mode, paper hesap, panel bildirimleri, Telegram düğmelerinin durumu). Durum dosyaları hep birlikte gider: sunucuda önceden kalan eski bir god mode veya Telegram durumu yeni journal'ın yanında kalmaz. Dosyalar GitHub'a hiç gitmez; şifreli SSH bağlantısıyla doğrudan sunucuya kopyalanır. Sunucuda sahibi `tradeagent` kullanıcısı olur ve yalnızca o okuyabilir (izin 600). Son olarak servisler başlar ve durumları ekrana yazılır: iki serviste de `active (running)` görmelisiniz. Bir servis çalışmıyorsa betik son kayıt satırlarını yazar ve hata ile biter.
+
+`config.yaml` içinde `data_dir: data` satırı olmalıdır (`config.example.yaml`'daki gibi): sunucudaki servis yalnızca uygulama klasöründeki `data/` klasörüne yazabilir. Satır yoksa betik yüklemeyi reddeder.
 
 Bundan sonra işlem geçmişinin asıl kopyası **sunucudadır**; bilgisayardaki `data\` klasörü eski bir kopya olarak kalır.
 
@@ -196,7 +206,7 @@ ssh root@SUNUCU_IP
 bash /opt/tradeagent/app/deploy/update.sh
 ```
 
-Betik kodu çeker, paketi yeniden kurar, servisleri yeniden başlatır ve durumu gösterir. Yalnızca GitHub'daki kod sunucuya gelir: bilgisayarda yapılıp gönderilmemiş değişiklikler gelmez. Sistem ayarlarını da (Python sürümü, güvenlik duvarı) yenilemek isterseniz `bash /opt/tradeagent/app/deploy/install.sh` da güvenle yeniden çalıştırılabilir.
+Betik kodu çeker, paketi yeniden kurar, servisleri yeniden başlatır ve durumu gösterir. Servislerden biri birkaç saniye sonra çalışmıyorsa son kayıt satırlarını yazar ve `HATA` ile biter. Yalnızca GitHub'daki kod sunucuya gelir: bilgisayarda yapılıp gönderilmemiş değişiklikler gelmez. Sistem ayarlarını da (Python sürümü, güvenlik duvarı) yenilemek isterseniz `bash /opt/tradeagent/app/deploy/install.sh` da güvenle yeniden çalıştırılabilir.
 
 ## 13. Yedekler
 
@@ -216,11 +226,13 @@ Bir şey yapmanız gerekmez: servisler sunucu açılınca kendiliğinden başlar
 
 ## 15. İzleme komutunu değiştirmek
 
-Sunucudaki izleme komutu, bilgisayarda kullandığınız görevin aynısıdır:
+Sunucudaki izleme komutu:
 
 ```
-watch --universe --tf 5m,15m --htf 1d --live --demo-auto
+watch --universe --tf 5m,15m --htf 1d --live --no-desktop
 ```
+
+Bu **bildirim** modudur ve hem demo hem gerçek para hesabında çalışır: her fırsat Telegram'a gelir, emir Telegram'daki **Onayla** düğmesiyle ya da panelden onaylayınca gider. God mode panelden açıksa ajan onay beklemeden gönderir (demo ve gerçek para). Bilgisayardaki görevden farkı `--demo-auto` olmamasıdır: o bayrak gerçek para hesabında ajanın başlamasını engeller.
 
 Değiştirmek için (ör. yalnızca belirli coinler) sunucuda ek ayar açın:
 
@@ -233,12 +245,12 @@ Açılan düzenleyicide (nano), `### Anything between here and the comment below
 ```ini
 [Service]
 ExecStart=
-ExecStart=/opt/tradeagent/venv/bin/tradeagent --config /opt/tradeagent/app/config.yaml watch --symbols BTC/USDT:USDT,ETH/USDT:USDT --tf 15m --live --demo-auto --no-desktop
+ExecStart=/opt/tradeagent/venv/bin/tradeagent --config /opt/tradeagent/app/config.yaml watch --symbols BTC/USDT:USDT,ETH/USDT:USDT --tf 15m --live --no-desktop
 ```
 
 Kaydedip çıkın (Ctrl+O, Enter, Ctrl+X) ve `systemctl restart tradeagent-watch`. Bu ek ayar güncellemelerde silinmez. `deploy/systemd/tradeagent-watch.service` dosyasını doğrudan düzenlemeyin; `update.sh` onu her seferinde yeniler.
 
-`--demo-auto` gerçek para hesabında çalışmaz; ajan başlamayı reddeder ve servis 15 saniyede bir yeniden dener. Gerçek hesaba geçerken bu ek ayarla `--demo-auto`'yu kaldırın (onaysız işlem gerçek parada yalnızca panelden açılan god mode ile mümkündür).
+Demo hesapta her fırsatın onaysız gönderilmesini istiyorsanız komutun sonuna `--demo-auto` ekleyebilirsiniz. Gerçek para hesabına geçmeden önce `--demo-auto`'yu ek ayardan çıkarın (`systemctl edit tradeagent-watch`; ek ayarı tamamen silmek için `systemctl revert tradeagent-watch`): bu bayrak gerçek para hesabında ajanın başlamasını reddeder. Servis o zaman yeniden denemez, `systemctl status tradeagent-watch` içinde `failed` görünür ve kayıtta `OTOMATİK MOD REDDEDİLDİ` yazar. Onaysız işlem gerçek parada yalnızca panelden açılan god mode ile mümkündür.
 
 ## 16. Güvenlik
 
@@ -247,9 +259,12 @@ Kaydedip çıkın (Ctrl+O, Enter, Ctrl+X) ve `systemctl restart tradeagent-watch
 - **SSH yalnızca anahtarla:** anahtarla girişin çalıştığından emin olduktan sonra parola ile girişi kapatabilirsiniz (isteğe bağlı, sunucuda):
 
   ```bash
-  printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' > /etc/ssh/sshd_config.d/99-yalnizca-anahtar.conf
+  printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' > /etc/ssh/sshd_config.d/00-yalnizca-anahtar.conf
   systemctl reload ssh
+  sshd -T | grep -E '^(passwordauthentication|kbdinteractiveauthentication)'
   ```
+
+  Son komut iki satır yazmalı: `passwordauthentication no` ve `kbdinteractiveauthentication no`. Dosya adı `00-` ile başlar, çünkü SSH bir ayarın okuduğu **ilk** değerini kullanır ve bu klasördeki dosyaları ada göre sırayla okur; Ubuntu görüntülerindeki `50-cloud-init.conf` parola girişini açık tutar ve adı sonra gelen bir dosyayı geçersiz kılar. `yes` görürseniz `ls /etc/ssh/sshd_config.d/` ile daha önce okunan bir dosya arayın.
 
   Kapattıktan sonra **yeni bir PowerShell penceresinde** `ssh root@SUNUCU_IP` ile girebildiğinizi deneyin; açık pencereyi o zamana kadar kapatmayın. Anahtar dosyanızı kaybederseniz hPanel'deki tarayıcı terminali ve root parolası ile girersiniz.
 - Hostinger hesabınızda iki adımlı doğrulamayı (2FA) açın: sunucunuza hPanel'den de erişilebilir.
@@ -265,18 +280,26 @@ Kaydedip çıkın (Ctrl+O, Enter, Ctrl+X) ve `systemctl restart tradeagent-watch
 
 | Belirti | Ne yapmalı |
 |---|---|
-| Servis çalışmıyor | `journalctl -u tradeagent-watch -n 50` son hatayı gösterir. `systemctl status tradeagent-watch` içinde `Condition: start condition unmet` (veya `failed`) yazıyorsa `config.yaml` veya `.env` yüklenmemiştir (8. adım). |
+| Servis çalışmıyor | `journalctl -u tradeagent-watch -n 50` son hatayı gösterir. `systemctl status tradeagent-watch` içinde `Condition: start condition unmet` yazıyorsa `config.yaml` veya `.env` yüklenmemiştir (8. adım). |
+| `failed` ve kayıtta `Ayar hatası` ya da `OTOMATİK MOD REDDEDİLDİ` | Ajan başlamayı reddetti; servis bu durumda yeniden denemez. `config.yaml`'ı düzeltip `Send-ToServer.ps1 -NoData` ile yükleyin. Gerçek para hesabında `--demo-auto` kullanılamaz (15. adım). |
 | Binance "Invalid API-key, IP, or permissions" | Sunucu IP'si API anahtarının listesinde değil (9. adım). |
 | Saat sorunu | `timedatectl` çıktısında `System clock synchronized: yes` olmalı; değilse `bash /root/install.sh` ile kurulumu yeniden çalıştırın. |
 | Panel tüneli açılmıyor | Bilgisayarda yerel panel açık olabilir (8765 dolu); kapatın. Sunucuda `systemctl status tradeagent-panel`. |
-| Telegram mesajları ikişer geliyor veya onay butonları tepki vermiyor | Bilgisayardaki izleme hâlâ çalışıyor olabilir: `Disable-LocalWatch.ps1` (7. adım). |
+| Telegram mesajları ikişer geliyor, onay butonları tepki vermiyor ya da "bu bot iki yerde dinleniyor" mesajı geliyor | Bilgisayardaki izleme hâlâ çalışıyor olabilir: `Disable-LocalWatch.ps1` ve bilgisayarın `.env` dosyasında `TELEGRAM_POLLER=false` (7. adım). |
 | `Permission denied (publickey)` | SSH anahtarı hPanel'e eklenmemiş ya da farklı bir anahtar dosyası kullanılıyor: betiklere `-KeyPath` ile verin. |
 
 **Bilgisayara geri dönmek** (sunucuyu bırakmak isterseniz):
 
 1. Sunucuda servisleri kapatın: `ssh root@SUNUCU_IP systemctl disable --now tradeagent-watch tradeagent-panel`
-2. Sunucudaki işlem geçmişini bilgisayara alın (PowerShell, proje klasöründe):
-   `scp root@SUNUCU_IP:/opt/tradeagent/app/data/journal.sqlite .\data\journal.sqlite`
+2. Sunucudaki `data/` klasörünün **tamamını** bilgisayara alın (PowerShell, proje klasöründe). Bilgisayardaki eski kopya silinmez, `data-eski-...` adıyla kenara alınır:
+
+   ```powershell
+   Rename-Item .\data "data-eski-$(Get-Date -Format yyyyMMdd-HHmmss)"
+   New-Item -ItemType Directory .\data | Out-Null
+   scp "root@SUNUCU_IP:/opt/tradeagent/app/data/*" .\data\
+   ```
+
+   Yalnızca `journal.sqlite`'ı almayın: bilgisayarda kalan eski `god_mode.json`, god mode'u sunucuda kapattığınız hâliyle değil eski hâliyle (ör. açık ve eski kâr kilidi tabanıyla) geri getirir; eski Telegram durumu da düğme basışlarını karıştırır.
 3. Yerel izlemeyi açın: `powershell -ExecutionPolicy Bypass -File .\scripts\Disable-LocalWatch.ps1 -Enable`
 
 ## Kit dosyaları

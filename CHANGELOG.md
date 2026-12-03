@@ -27,6 +27,34 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [
 - `tradeagent telegram-bot [--live]`: yalnızca düğmeleri dinler (ayrı servis veya deneme); `watch --no-telegram-bot` ile birlikte kullanılır. `.env`: `TELEGRAM_APPROVALS=false` düğmeleri kapatır.
 - `watch`, Telegram tanımlıysa düğmeleri kendisi dinler (`--once` hariç). Aynı bot iki yerde dinlenirse açık bir uyarı yazılır ve yeniden denenir.
 
+### Düzeltildi
+- Hesabın gerçekleşen kâr/zararı artık journal'da kalıcı tutulur (`income_events`): ilk okuma Binance'ın verdiği son 3 ayı alır, sonrakiler yalnız yeni satırları (kısa bir örtüşmeyle, tekrarlar atlanır). 3 aydan eski kapanışlar artık sermayeden düşmez; hedef başlangıcı boşken kayan "son 90 gün" penceresi yok.
+- Her hesap için tek kaynak: kayıt hedef başlangıcını kapsıyorsa o, kapsamıyorsa (başlangıç 3 aydan eski) ajanın günlüğü kullanılır ve nedeni yazılır. Borsa bir kez okunamazsa kaynak değişmez, son başarılı okumadaki kayıt kullanılır ve uyarı gösterilir.
+- God mode, kâr/zarar kaynağı değiştiğinde (ör. borsa ilk kez okunabildiğinde) o turda fren/kilit kararı vermez; zirve ve taban yeni kaynağa göre yeniden kurulur.
+- Borsa gelir geçmişi sayfalanırken aynı milisaniyeyi paylaşan satırlar (aynı dolumun K/Z'si ve komisyonu) atlanmıyor; sayfa sınırı aşılırsa eksik toplam yerine hata verilir.
+- Panel ve sanal hesap Binance'ı en fazla dakikada bir sorar (önceden her yenilemede, sınırsız büyüyen bir önbellekle).
+- BNB ile ödenen komisyonlar artık düşmüyor: o anki BNB/USDT fiyatıyla yaklaşık USDT'ye çevrilir; fiyat yoksa "BNB komisyonu ayrı" olarak gösterilir.
+- Geçmiş'teki her kapanışın net K/Z'si pozisyonun açılış komisyonunu da içerir; kazanç/kayıp sayısı bununla hesaplanır.
+- Telegram `/durum` hedef sermayesini panelle aynı kaynaktan (Binance gelir geçmişi) okur.
+- God mode kartı ve açma penceresi, ayrılan sermayenin hesaptaki tüm işlemleri (elle açılanlar dahil) saydığını ve frenin hesaptaki bütün pozisyonları kapattığını açıkça yazar.
+- `/godkapat` ya da panelden kapatılan god mode, izleme o sırada hesabı okuyorsa kendiliğinden yeniden açılabiliyor ve ajan onaysız gerçek emir gönderebiliyordu. God mode durumu artık her süreçte ortak bir dosya kilidiyle güncellenir; izleme kilit içinde durumu yeniden okur ve kapalıysa ya da yeni bir oturum başladıysa hiçbir şey yazmaz. Onaysız gönderimden hemen önce god mode bir kez daha okunur; kapatılmışsa emir gitmez, bilet onaya düşer.
+- Telegram'dan (ya da panelden) onaylanan bir emir gönderilirken izlemenin "pozisyonu kalmayan koruyucu emir" temizliği, giriş henüz gitmeden konan stop ve hedefi iptal edebiliyordu (pozisyon stopsuz kalabilirdi). Temizlik artık gönderim kilidi altında çalışır ve journal'da gönderiliyor / gönderildi / belirsiz görünen biletlerin sembollerine dokunmaz.
+- Telegram botu iki yerde dinlenince basışlar ve `/godkapat` yanlış makineye gidebiliyordu: aynı klasörde ikinci dinleyici artık başlamaz; başka bir makinede de dinleniyorsa Telegram'a (saatte en fazla bir kez) makine adıyla uyarı gelir; `/durum` ve `/godkapat` cevabı hangi makinenin verdiğini yazar. Yeni `.env` ayarı `TELEGRAM_POLLER=false`: bu makine botu dinlemez (sunucudaki servis bu satırı yok sayar). `install-watch-task.ps1` görevi yeniden kurarken ya da kaldırırken arkada kalan eski `watch` sürecini de durdurur.
+- Telegram onayında emir durumu belirsiz kaldığında (bağlantı koptu, journal'a yazılamadı) cevap artık "Gönderilemedi" değil "DURUM BELİRSİZ - borsayı kontrol edin"; gönderilen emirler listelenir.
+- `/durum` ve diğer komutlar yalnızca botla kendi özel sohbetinizde çalışır; bir gruptan ya da başkasından gelen mesaja bot hiç cevap vermez (hesap bilgisi gruba gitmez).
+- Giriş dolmadan fiyat ilk kâr hedefine (`tp1`) ulaşırsa giriş ve koruyucu emirler iptal edilir (hedef 1'de olduğu gibi). Önceden borsadaki `tp1` emri pozisyon yokken tetiklenip boşa gidiyor, giriş sonradan dolunca pozisyonun yarısı kâr emri olmadan kalıyordu. Paper simülasyonu da aynı kuralı uygular.
+- Tetiklenen ama hiçbir şey kapatmayan bir `tp1` emri artık "Kısmi kâr alındı" sayılmaz: yalnızca borsanın bildirdiği gerçekleşen miktar sayılır; bildirilmezse pozisyonun gerçekten küçüldüğü kontrol edilir. Sahte bildirim gitmez, stop boşuna taşınmaz.
+- Fiyatı `tp1`'i zaten geçmiş (ama hedefe ulaşmamış) bir bilet gönderilmez ve nedeni yazılır. Önceden borsa `tp1` emrini reddediyor (-2021), bütün bilet geri alınıyordu; god mode her taramada yeniden deniyordu.
+- Kısmi kârdan sonra stop girişe çekilirken borsada iki stop varsa en iyisine bakılır; kullanıcının yükselttiği daha iyi stop artık iptal edilmez.
+- Grafikteki "Kısmi kâr" çizgisi: elle açılan (Yeni işlem) biletlerde de çizilir, onay penceresi kendi hesapladığı `tp1`'i grafiğe verir; gönderilmiş biletlerde borsaya konan (tick'e yuvarlanmış) `tp1` çizilir ve `tp1` dolunca kalkar.
+- Sunucudaki `tradeagent-watch` servisi gerçek para hesabında da çalışır: `--demo-auto` servisten çıkarıldı (bildirim modu; god mode açıksa yine onaysız gönderir). Önceden ajan başlamayı reddediyor, servis 15 sn'de bir sessizce yeniden deniyor, tarama, Telegram düğmeleri ve god mode freni hiç çalışmıyordu. Başlamayı reddetme (çıkış kodu 2) artık yeniden denenmez; servis `failed` görünür.
+- `update.sh` ve `Send-ToServer.ps1`, servisleri yeniden başlattıktan sonra çalıştıklarını kontrol eder; çalışmayan servisin son kayıt satırlarını yazar ve hata ile biter.
+- `Send-ToServer.ps1`, `config.yaml`'da `data_dir: data` satırı yoksa yüklemeyi reddeder (önceden geçiyordu ve servisler yazamadıkları bir klasör yüzünden başlayamıyordu).
+- `Send-ToServer.ps1` Telegram durumunu (`telegram_offset.json`, `telegram_buttons.json`) da yükler; sunucu bilgisayarın işlediği bir düğme basışını yeniden işlemez. Yüklenen veri sunucudaki durumu bütünüyle değiştirir: eski `god_mode.json` veya Telegram durumu yeni journal'ın yanında kalmaz.
+- Bilgisayara geri dönme adımları yalnızca journal'ı değil sunucudaki `data/` klasörünün tamamını alır; eski `god_mode.json` god mode'u eski hâliyle geri getirmez.
+- SSH parola girişini kapatma adımı Ubuntu bulut görüntülerinde de çalışır (`00-yalnizca-anahtar.conf`; `50-cloud-init.conf` önceden onu geçersiz kılıyordu) ve `sshd -T` ile doğrulanır.
+- `install.sh` güvenlik duvarında `ssh.socket`'in dinlediği portu ve o anki SSH bağlantısının portunu da açar; özel bir SSH portundaki bağlantı kopmaz.
+
 ## [0.11.0] - 2026-11-26
 
 ### Eklendi
