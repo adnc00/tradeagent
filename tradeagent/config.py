@@ -15,6 +15,7 @@ from typing import Any
 
 import yaml
 
+from tradeagent.analog import AnalogConfig
 from tradeagent.god import GodConfig
 from tradeagent.models import RiskLimits
 from tradeagent.risk import MAX_FEE_RATE
@@ -152,6 +153,7 @@ class Config:
     universe: UniverseConfig = field(default_factory=UniverseConfig)
     goal: GoalConfig = field(default_factory=GoalConfig)
     god: GodConfig = field(default_factory=GodConfig)
+    analog: AnalogConfig = field(default_factory=AnalogConfig)
     source: Path | None = None
 
     @property
@@ -161,6 +163,14 @@ class Config:
     @property
     def paper_state_path(self) -> Path:
         return self.data_dir / "paper_state.json"
+
+    @property
+    def history_path(self) -> Path:
+        return self.data_dir / "history.sqlite"
+
+    @property
+    def analog_state_path(self) -> Path:
+        return self.data_dir / "analog_state.json"
 
 
 _SECTIONS: dict[str, type] = {
@@ -173,6 +183,7 @@ _SECTIONS: dict[str, type] = {
     "universe": UniverseConfig,
     "goal": GoalConfig,
     "god": GodConfig,
+    "analog": AnalogConfig,
 }
 
 
@@ -229,6 +240,10 @@ def _coerce(key: str, value: Any, default: Any) -> Any:
             raise ConfigError(f"Geçersiz değer: {key}={value!r} (sonlu bir sayı olmalı).")
         return float(value)
     if isinstance(default, tuple):
+        if default and all(isinstance(v, int) and not isinstance(v, bool) for v in default):
+            if not isinstance(value, list) or not all(isinstance(v, int) and not isinstance(v, bool) for v in value):
+                raise ConfigError(f"Geçersiz değer: {key} bir tam sayı listesi olmalı, ör. [2, 3, 4, 5].")
+            return tuple(value)
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise ConfigError(f"Geçersiz değer: {key} bir metin listesi olmalı, ör. [BTC/USDT, AAPL].")
         return tuple(value)

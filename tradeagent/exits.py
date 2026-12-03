@@ -5,6 +5,10 @@ stop distance), the rest keeps the ticket's own target. Once ``tp1`` has filled
 the stop is moved to the entry plus the round-trip fees, so what is left can
 no longer lose money. ``partial_plan`` is pure: the brokers and the CLI call it
 with the venue's rounding and minimum.
+
+Tickets with a trailing stop (``trail_pct``, the analog strategy) never get a staged
+take-profit: their profit is protected by the trailing leg instead, which keeps the
+legs simple (stop + target + trailing stop, each for the whole quantity).
 """
 
 from collections.abc import Callable
@@ -12,6 +16,9 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from tradeagent.models import OrderTicket
+
+# Trailing stop callback limits in percent (Binance USDⓈ-M TRAILING_STOP_MARKET callbackRate).
+TRAIL_PCT_RANGE = (0.1, 10.0)
 
 
 class PartialSettings(Protocol):
@@ -36,6 +43,19 @@ class PartialPlan:
     move_stop: bool = True
 
 
+def trail_problem(ticket: OrderTicket) -> str | None:
+    """Why the ticket's trailing stop cannot be placed (Turkish), ``None`` when it is fine or absent."""
+    if ticket.trail_pct is None:
+        return None
+    low, high = TRAIL_PCT_RANGE
+    if not low <= float(ticket.trail_pct) <= high:
+        return f"İz süren stop oranı %{low:g} ile %{high:g} arasında olmalı (bilet %{ticket.trail_pct:g})."
+    activation = ticket.trail_activation
+    if activation is None or not activation > 0 or (activation - ticket.entry) * ticket.side.sign <= 0:
+        return "İz süren stopun başlama fiyatı girişin kâr tarafında olmalı."
+    return None
+
+
 def breakeven_price(ticket: OrderTicket, fee_rate: float) -> float:
     """The entry moved by the round-trip fees in the profit direction."""
     return ticket.entry * (1.0 + ticket.side.sign * 2.0 * fee_rate)
@@ -50,9 +70,11 @@ def partial_plan(
 ) -> PartialPlan | None:
     """The staged exit for ``ticket``, or ``None`` when a single take-profit is used.
 
-    ``None`` when the feature is off, the ticket has no stop or target, ``tp1`` would not lie
-    strictly between the entry and the target, or either part is below the venue minimum.
+    ``None`` when the feature is off, the ticket has a trailing stop, no stop or no target, ``tp1``
+    would not lie strictly between the entry and the target, or either part is below the venue minimum.
     """
+    if ticket.trail_pct is not None:
+        return None
     pct = float(settings.partial_exit_pct)
     target, stop = ticket.take_profit, ticket.stop
     if pct <= 0 or stop is None or target is None or ticket.qty <= 0:

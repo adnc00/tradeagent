@@ -6,10 +6,19 @@ used for the entry, why the stop and the target sit where they do, the
 reward-to-risk and what can go wrong.
 """
 
+from typing import Any
+
+from tradeagent.analog import percent_of
 from tradeagent.exits import PartialPlan
 from tradeagent.models import OrderTicket, Setup
 from tradeagent.notify import num
 from tradeagent.risk import rr_after_fees
+
+ANALOG_TITLE = "Geçmişte benzer mumlar"
+ANALOG_CAVEAT = (
+    "Geçmişte işe yarayan bir yapı gelecekte de işe yarayacak diye bir garanti yok; "
+    "benzer örnekler birbirine bağımlı olabilir."
+)
 
 _LEVEL_TR = {
     "swing_low": "önceki dip",
@@ -76,10 +85,95 @@ def _staged_lines(ticket: OrderTicket, partial: PartialPlan | None) -> list[tupl
     return [("Kademeli kâr alma", text)]
 
 
-def explain(ticket: OrderTicket, setup: Setup | None, partial: PartialPlan | None = None) -> list[tuple[str, str]]:
-    """(başlık, açıklama) satırları, yeni başlayan biri için. ``partial``: kademeli kâr planı (varsa)."""
+def percent_in(value: float) -> str:
+    """``%90'ında``: a rounded percentage with the Turkish locative ending."""
+    possessive = percent_of(value)
+    return possessive + ("nda" if possessive[-1] in "ıu" else "nde")
+
+
+def _share(value: Any) -> float:
+    return float(value or 0.0) * 100.0
+
+
+def _analog_lines(ticket: OrderTicket, summary: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """What the look-alike search found, for an ICT ticket (confirmation) or an analog ticket (its reason)."""
+    if not summary:
+        return []
+    timeframe = summary.get("timeframe") or ticket.timeframe
+    if summary.get("status") != "ok":
+        if summary.get("status") == "no_data":
+            return [(ANALOG_TITLE, (
+                f"Bu sembolün {timeframe} grafiği için geçmiş veri yok; benzer mum karşılaştırması yapılamadı ve bilet "
+                f"bu yüzden elenmedi. İndirmek için: tradeagent history --symbols {ticket.symbol} --tf {timeframe}"
+            ))]
+        return [(ANALOG_TITLE, "Benzer mum karşılaştırması bu sefer yapılamadı; bilet bu yüzden elenmedi.")]
+    long = ticket.side.value == "long"
+    count, hit = summary.get("count"), _share(summary.get("hit_rate"))
+    text = (
+        f"Grafikteki son {summary.get('k')} kapanmış mumun şekli (her mumun açılış, en yüksek, en düşük ve kapanış fiyatı, "
+        f"oynaklığa göre ölçeklenmiş) bu sembolün {timeframe} grafiğindeki son {tr(summary.get('bars'))} mumluk "
+        f"geçmişinde arandı ve en çok benzeyen {count} örnek bulundu. Bu benzerlerden sonraki {summary.get('horizon')} "
+        f"mumda fiyat benzerlerin {percent_of(_share(summary.get('up_share')))} yükseldi, "
+        f"{percent_of(_share(summary.get('down_share')))} düştü. "
+    )
+    if summary.get("kind") == "strategy":
+        text += (
+            f"Bu yüzden {'alış' if long else 'satış'} yönü seçildi. Aynı stop ve hedefle benzerlerin {percent_of(hit)} "
+            f"stoptan önce hedefe ulaştı; ortalama sonuç {_signed(summary.get('expectancy_r'))}R. "
+        )
+    else:
+        need = _share(summary.get("break_even"))
+        verdict = "Geçmiş bu işlemi destekliyor." if hit >= need else (
+            "Geçmiş bu işlemi desteklemiyor; ayar gereği yalnızca bilgi olarak gösteriliyor."
+        )
+        text += (
+            f"Bu biletin kendi stop ve hedef mesafesiyle benzerlerin {percent_of(hit)} stoptan önce hedefe ulaştı "
+            f"(bu kazanç/risk oranıyla başabaş için yaklaşık %{need:.0f} yeterli). {verdict} "
+        )
+    return [(ANALOG_TITLE, text + ANALOG_CAVEAT)]
+
+
+def _signed(value: Any) -> str:
+    number = round(float(value or 0.0), 2)
+    return ("+" if number >= 0 else "") + tr(number)
+
+
+def _analog_ticket_lines(ticket: OrderTicket, summary: dict[str, Any], action: str) -> list[tuple[str, str]]:
+    long = ticket.side.value == "long"
+    lines = [
+        ("Önerilen işlem", f"{ticket.symbol} için {action}. Giriş {tr(ticket.entry)} (son kapanış fiyatı, limit emir), "
+                           f"stop {tr(ticket.stop)}, hedef {tr(ticket.take_profit)} ({ticket.timeframe} grafik)."),
+        *_analog_lines(ticket, summary),
+        ("Stop neden orada?", (
+            f"Stop {tr(ticket.stop)}: kârla biten benzer örneklerin {percent_in(float(summary.get('stop_percentile') or 90))} "
+            f"fiyat bundan daha fazla ters gitmedi; stop'u bunun biraz dışına koyduk ki 'önce düşürüp stop patlatma' "
+            f"iğnelerinde çıkmayalım. Fiyat buraya {'inerse' if long else 'çıkarsa'} fikir yanlış çıkmış demektir; zarar "
+            "baştan belirlenen tutarda kalır."
+        )),
+        ("Hedef neden orada?", (
+            f"Hedef {tr(ticket.take_profit)}: kârla biten benzerlerin tipik (ortanca) lehe hareketi. Uzak bir hedef yerine "
+            "benzerlerin çoğunun ulaştığı küçük bir hedef seçildi."
+        )),
+    ]
+    if ticket.trail_pct is not None and ticket.trail_activation is not None:
+        lines.append(("İz süren stop", (
+            f"Fiyat {tr(ticket.trail_activation)} seviyesine {'çıkınca' if long else 'inince'} iz süren stop devreye "
+            f"girer: fiyat ulaştığı en iyi noktadan %{tr(ticket.trail_pct)} geri dönerse pozisyon kapanır, böylece "
+            "kazancın bir kısmı korunur (sabit stop da yerinde kalır)."
+        )))
+    return [*lines, *_reward_lines(ticket), _risks()]
+
+
+def explain(
+    ticket: OrderTicket, setup: Setup | None, partial: PartialPlan | None = None, analog: dict[str, Any] | None = None
+) -> list[tuple[str, str]]:
+    """(başlık, açıklama) satırları, yeni başlayan biri için. ``partial``: kademeli kâr planı (varsa);
+    ``analog``: benzer mum özeti (verilmezse biletin kendi özeti)."""
     long = ticket.side.value == "long"
     action = "alış (long: fiyatın yükselmesinden kazanç)" if long else "açığa satış (short: fiyatın düşmesinden kazanç)"
+    summary = analog if analog is not None else ticket.analog
+    if setup is None and summary and summary.get("kind") == "strategy" and summary.get("status") == "ok":
+        return _analog_ticket_lines(ticket, summary, action)
     if setup is None:
         return [
             ("Bu işlem", f"Elle oluşturulan bir {action} işlemi; {tr(ticket.entry)} fiyatından giriş."),
@@ -130,6 +224,7 @@ def explain(ticket: OrderTicket, setup: Setup | None, partial: PartialPlan | Non
             f"Hedef {tr(ticket.take_profit)}: {'yukarıdaki' if long else 'aşağıdaki'} ilk dokunulmamış {target_name}. "
             f"Bu seviyede bekleyen emirler fiyatı kendine çeker ve fiyat orada çoğu zaman tepki verir; kâr orada alınır."
         )),
+        *_analog_lines(ticket, summary),
         *_staged_lines(ticket, partial),
         *_reward_lines(ticket),
         _risks(),

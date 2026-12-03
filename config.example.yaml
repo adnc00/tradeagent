@@ -95,3 +95,26 @@ god:
   post_target_tolerance_pct: 10  # hedefe ulaşınca taban: hedefin bu % altı (1000 -> 900)
   trail_pct: 12                  # sonra taban zirvenin bu % altına kadar yükselir, hiç inmez (1700 -> ~1500)
   stretch_target: 0              # üst hedef (USDT); ulaşınca kârı alıp durur (0 = yok)
+
+# Benzer mum taraması: son 2-5 kapanmış mumun şekline en çok benzeyen geçmiş mumları aynı sembolün kendi
+# geçmişinde arar ve sonrasında fiyatın ne yaptığına bakar. Önce geçmişi indirin:
+#   tradeagent history --symbols BTC/USDT:USDT,ETH/USDT:USDT --tf 5m,15m,30m,1h,4h
+# Geçmişi olmayan sembolde hiçbir şey filtrelenmez ("geçmiş veri yok" notu düşülür).
+# Gerçek parayla kullanmadan önce: tradeagent analog-backtest --symbols BTC/USDT:USDT --tf 1h --k 3
+analog:
+  enabled: true            # benzer mum taramasını kullan (false = tamamen kapalı)
+  strategy: true           # benzerlerin çoğunluk yönünde ayrı bilet üret (ICT'den bağımsız strateji)
+  filter_ict: true         # ICT bileti, benzerleri hedefe stoptan önce yeterince sık gitmediyse reddedilir
+  timeframes: [5m, 15m, 30m, 1h, 4h]   # stratejinin baktığı zaman dilimleri (mum kapanınca değerlendirilir)
+  ks: [2, 3, 4, 5]         # son kaç mumun şekli aranır (2B, 3B, 4B, 5B)
+  history_bars: 30000      # sembol ve zaman dilimi başına geçmiş mum sayısı (history komutu bu kadar indirir)
+  top_n: 100               # en çok kaç benzer alınır
+  horizon_bars: 24         # benzerden sonra kaç mum izlenir (sonuç penceresi)
+  min_matches: 30          # bundan az benzer varsa sinyal yok (az örnekle karar verilmez)
+  max_distance: 0.6        # benzerlik eşiği (ATR biriminde ortalama fark; küçük = daha sıkı, 0 = sınırsız)
+  min_edge: 0.05           # yön payı en az %50 + bu kadar olmalı (0.05 = benzerlerin en az %55'i aynı yöne)
+  stop_percentile: 90      # stop: kârla biten benzerlerin %90'ının gördüğü en kötü ters hareketin biraz dışı
+  stop_buffer_atr: 0.1     # stop'a eklenen pay (ATR cinsinden)
+  trail: true              # strateji biletlerine iz süren stop (kâr korunur; bu biletlerde kademeli kâr yok)
+  max_symbols: 40          # strateji her turda en fazla bu kadar sembole bakar (universe'te en yüksek hacimliler)
+  max_open_positions: 3    # açık bilet sayısı bunu bulunca strateji yeni bilet üretmez
