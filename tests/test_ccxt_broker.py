@@ -314,6 +314,14 @@ def test_prices_are_rounded_toward_less_risk():
     assert broker.normalize_qty(SYMBOL, 1.23456) == 1.234
 
 
+def test_a_market_without_a_usable_price_tick_keeps_the_prices():
+    # Binance demo lists ELSA/USDT:USDT with precision.price 0.0: dividing by it stopped the whole scan.
+    fake = FakeExchange()
+    fake.markets[SYMBOL]["precision"]["price"] = 0.0
+    broker = broker_with(fake)
+    assert broker.normalize_prices(SYMBOL, Side.LONG, 100.04, 98.03, [106.07]) == (100.04, 98.03, [106.07])
+
+
 def test_venue_minimums_are_reported():
     broker = broker_with(FakeExchange())
     assert broker.venue_problems(make_ticket(qty=0.001, entry=100.0)) != []  # 0.10 USDT < 5 USDT minimum

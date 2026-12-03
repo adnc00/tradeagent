@@ -235,6 +235,8 @@ class CcxtBroker(Broker):
         if precision is None:
             return entry, stop, list(targets)
         tick = precision if self._exchange.precisionMode == ccxt.TICK_SIZE else 10.0 ** -precision
+        if not tick > 0:  # some listings state a tick of 0 (Binance demo: ELSA); nothing to round to
+            return entry, stop, list(targets)
         toward_entry_from_below = ROUND_CEILING  # long stop / short target
         toward_entry_from_above = ROUND_FLOOR  # long target / short stop
         long = side is Side.LONG

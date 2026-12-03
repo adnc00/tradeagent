@@ -285,6 +285,35 @@ def record_equity(broker: Broker, journal: Journal, goal=None) -> None:
         print(f"Uyarı: {broker.name} bakiyesi okunamadı ({exc}).")
 
 
+def goal_exhausted_alert(cfg: Config, broker: Broker, journal: Journal, channels: list) -> None:
+    """When the goal's allocated capital is used up (start capital + the account's net realized P&L since
+    the start is zero or less), every new trade is refused. Say so plainly, once per goal start."""
+    goal = cfg.goal
+    if goal is None or not goal.enabled or isinstance(broker, PaperBroker):
+        return
+    try:
+        summary = account_realized(broker, journal, goal.since_moment())
+    except Exception:  # bookkeeping only: the risk engine still refuses the trades
+        return
+    left = goal.start_capital + summary.net
+    if left > 0:
+        return
+    print(f"Hedef sermayesi tükendi ({money(left)} USDT): ajan bu hesapta yeni işlem açmıyor.")
+    if not journal.claim_notification(f"goal:{broker.name}:{goal.since or '-'}", "exhausted"):
+        return
+    since = goal.since or "başlangıç"
+    _send(channels, notify.Alert(
+        "Hedef sermayesi tükendi - yeni işlem açılmıyor",
+        f"Hesap: {broker.name} ({broker.environment})\n"
+        f"Başlangıç {money(goal.start_capital)} USDT + {since} tarihinden beri borsada gerçekleşen net kâr/zarar "
+        f"{money(summary.net)} USDT = {money(left)} USDT.\n"
+        "Bu tutar hesaptaki bütün kapanışları sayar: Binance'ta elle açıp kapattığınız işlemler de dahil.\n"
+        "Ayrılan sermaye bittiği için risk motoru her yeni bileti reddediyor; açık pozisyonlar ve stopları yerinde.\n"
+        "Yeni bir dönem başlatmak isterseniz config.yaml → goal.since tarihini bugüne alın ve izlemeyi yeniden "
+        "başlatın (o tarihten önceki kapanışlar sayılmaz).",
+    ))
+
+
 def backfill_results(broker: Broker, journal: Journal) -> list[str]:
     """Record R and P&L for closed tickets whose result was not known when they closed."""
     filled: list[str] = []
@@ -1662,6 +1691,7 @@ def watch_cycle(args: argparse.Namespace, cfg: Config, journal: Journal, channel
         mark_filled(broker, journal)
         manage_partials(broker, journal, cfg, channels)
         record_equity(broker, journal, cfg.goal)
+        goal_exhausted_alert(cfg, broker, journal, channels)
         god_check(cfg, broker, journal, channels)
         clean_orphans(broker, journal)
         for ticket_id in backfill_results(broker, journal):
@@ -1689,15 +1719,18 @@ def watch_cycle(args: argparse.Namespace, cfg: Config, journal: Journal, channel
         if current is None or current.status != "new":
             continue
         broker = broker_for(current.symbol)
-        details = dict(
-            mmr=cfg.risk.mmr,
-            stats=stats,
-            narrative=setup.narrative if setup is not None else current.reason,
-            explanation=explain(current, setup, partial=exits.plan_for_ticket(current, cfg, broker)),
-            killzone=setup.killzone if setup is not None else None,
-            valid_minutes=cfg.execution.ticket_max_age_minutes,
-        )
-        offer_ticket(args, cfg, journal, channels, current, broker, live_for(current.symbol), details)
+        try:  # one ticket's odd venue data must not stop the other offers
+            details = dict(
+                mmr=cfg.risk.mmr,
+                stats=stats,
+                narrative=setup.narrative if setup is not None else current.reason,
+                explanation=explain(current, setup, partial=exits.plan_for_ticket(current, cfg, broker)),
+                killzone=setup.killzone if setup is not None else None,
+                valid_minutes=cfg.execution.ticket_max_age_minutes,
+            )
+            offer_ticket(args, cfg, journal, channels, current, broker, live_for(current.symbol), details)
+        except Exception as exc:
+            print(f"  [{current.id}] {current.symbol}: bilet işlenemedi ({type(exc).__name__}: {exc}); sonraki taramada yeniden denenecek.")
     return len(symbols)
 
 

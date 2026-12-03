@@ -2,6 +2,12 @@
 
 Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [SemVer](https://semver.org/lang/tr/).
 
+## [0.13.1] - 2026-12-03
+
+### Düzeltildi
+- İzleme her taramada `DivisionByZero` hatasıyla duruyordu: Binance demo bazı pariteleri (ör. ELSA) fiyat adımı 0 ile listeliyor ve fiyat yuvarlama sıfıra bölüyordu. Adımı 0 olan pariteler yuvarlanmadan geçer; ayrıca tek bir biletin hatası artık o turdaki diğer biletleri durdurmaz (bilet atlanır, sonraki taramada yeniden denenir).
+- Hedefe ayrılan sermaye bittiğinde (başlangıç + hesabın gerçekleşen net K/Z'si sıfır ya da eksi) her bilet anlaşılmaz bir "Hesap özsermayesi geçersiz" nedeniyle reddediliyordu. Artık Telegram'a bir kez açık bir mesaj gider: rakamlar, elle yapılan işlemlerin de sayıldığı ve yeni dönem için `goal.since` tarihinin güncellenmesi.
+
 ## [0.13.0] - 2026-12-03
 
 ### Eklendi

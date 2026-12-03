@@ -254,3 +254,22 @@ def test_live_fill_marks_ticket_open_and_is_announced(config_path, inbox):
     finally:
         journal.close()
     assert any("giriş doldu" in a.title for a in inbox.alerts)
+
+
+def test_one_broken_ticket_does_not_stop_the_other_offers(config_path, inbox, monkeypatch, capsys):
+    # A venue listing with odd metadata (Binance demo: a price tick of 0) used to abort the whole cycle.
+    real = cli.offer_ticket
+    seen = []
+
+    def first_breaks(args, cfg, journal, channels, current, *rest):
+        seen.append(current.symbol)
+        if len(seen) == 1:
+            raise ArithmeticError("tick 0")
+        return real(args, cfg, journal, channels, current, *rest)
+
+    monkeypatch.setattr(cli, "offer_ticket", first_breaks)
+    assert cli.main(["--config", str(config_path), "watch", "--symbols", "BTC/USDT,AAPL", "--once"]) == 0
+    assert len(seen) == 2
+    out = capsys.readouterr().out
+    assert "tick 0" in out
+    assert not any("izleme hatası" in a.title for a in inbox.alerts)
