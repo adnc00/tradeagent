@@ -388,16 +388,22 @@ class CcxtBroker(Broker):
             for role, raw, qty in placed
         ]
 
-    def cancel_orphans(self) -> list[str]:
-        """Cancel reduce-only orders left on symbols that hold no position and no pending entry."""
-        held = {p.symbol for p in self.get_positions()}
+    def cancel_orphans(self, busy: Callable[[], Iterable[str]] = tuple) -> list[str]:
+        """Cancel reduce-only orders left on symbols that hold no position and no pending entry.
+
+        ``busy`` names symbols whose ticket is being sent (its protective legs go out before the entry).
+        It is asked after the orders are listed, and positions are read after that too: a leg seen here
+        was placed after its ticket's claim, and an entry that fills meanwhile shows up as a position."""
         by_symbol: dict[str, list[dict[str, Any]]] = {}
         for raw, _ in self._raw_open_orders(None):
             if raw.get("symbol"):
                 by_symbol.setdefault(str(raw["symbol"]), []).append(raw)
+        if not by_symbol:
+            return []
+        skip = set(busy()) | {p.symbol for p in self.get_positions()}
         cleaned = []
         for symbol, orders in sorted(by_symbol.items()):
-            if symbol in held:
+            if symbol in skip:
                 continue
             if all(raw.get("reduceOnly") or raw.get("closePosition") for raw in orders):
                 self.cancel_orders(symbol)

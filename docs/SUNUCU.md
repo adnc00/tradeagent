@@ -130,6 +130,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\Disable-LocalWatch.ps1
 
 Bu, Görev Zamanlayıcı'daki `tradeagent-watch` görevini durdurur ve kapatır (silmez; geri açmak için `-Enable`). Açık bir yerel panel penceresi varsa onu da kapatın.
 
+Bilgisayarın Telegram botunu bir daha dinlememesi için (ör. elle bir `watch` başlatırsanız ya da görev yeniden açılırsa) bilgisayardaki `.env` dosyasına şu satırı da ekleyin:
+
+```
+TELEGRAM_POLLER=false
+```
+
+Bu satır sunucuya kopyalansa da sunucu botu dinlemeye devam eder (servis dosyası `TELEGRAM_POLLER=true` der). Bot yine de iki yerde dinlenirse Telegram'a `⚠ DİKKAT: bu bot iki yerde dinleniyor` mesajı gelir; `/durum` cevabının sonundaki `Yanıtlayan:` satırı hangi makinenin cevap verdiğini gösterir. Ayrıntılar: [docs/TELEGRAM.md](TELEGRAM.md), 7. adım.
+
 ## 8. Ayarları ve işlem geçmişini sunucuya taşımak
 
 ```powershell
@@ -269,7 +277,7 @@ Kaydedip çıkın (Ctrl+O, Enter, Ctrl+X) ve `systemctl restart tradeagent-watch
 | Binance "Invalid API-key, IP, or permissions" | Sunucu IP'si API anahtarının listesinde değil (9. adım). |
 | Saat sorunu | `timedatectl` çıktısında `System clock synchronized: yes` olmalı; değilse `bash /root/install.sh` ile kurulumu yeniden çalıştırın. |
 | Panel tüneli açılmıyor | Bilgisayarda yerel panel açık olabilir (8765 dolu); kapatın. Sunucuda `systemctl status tradeagent-panel`. |
-| Telegram mesajları ikişer geliyor veya onay butonları tepki vermiyor | Bilgisayardaki izleme hâlâ çalışıyor olabilir: `Disable-LocalWatch.ps1` (7. adım). |
+| Telegram mesajları ikişer geliyor, onay butonları tepki vermiyor ya da "bu bot iki yerde dinleniyor" mesajı geliyor | Bilgisayardaki izleme hâlâ çalışıyor olabilir: `Disable-LocalWatch.ps1` ve bilgisayarın `.env` dosyasında `TELEGRAM_POLLER=false` (7. adım). |
 | `Permission denied (publickey)` | SSH anahtarı hPanel'e eklenmemiş ya da farklı bir anahtar dosyası kullanılıyor: betiklere `-KeyPath` ile verin. |
 
 **Bilgisayara geri dönmek** (sunucuyu bırakmak isterseniz):

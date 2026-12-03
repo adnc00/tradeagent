@@ -639,6 +639,13 @@ class Journal:
         )
         return [self._ticket_from_row(r) for r in rows]
 
+    def symbols_in_flight(self) -> set[str]:
+        """Symbols of tickets being sent, just sent or of unknown state (any broker, any process)."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT symbol FROM tickets WHERE status IN ('submitting', 'submitted', 'unknown')"
+        )
+        return {row["symbol"] for row in rows}
+
     # --- notifications (watch loop) -------------------------------------------------------------
 
     def claim_notification(self, ticket_id: str, kind: str) -> bool:

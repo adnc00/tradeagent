@@ -37,6 +37,11 @@ Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [
 - Geçmiş'teki her kapanışın net K/Z'si pozisyonun açılış komisyonunu da içerir; kazanç/kayıp sayısı bununla hesaplanır.
 - Telegram `/durum` hedef sermayesini panelle aynı kaynaktan (Binance gelir geçmişi) okur.
 - God mode kartı ve açma penceresi, ayrılan sermayenin hesaptaki tüm işlemleri (elle açılanlar dahil) saydığını ve frenin hesaptaki bütün pozisyonları kapattığını açıkça yazar.
+- `/godkapat` ya da panelden kapatılan god mode, izleme o sırada hesabı okuyorsa kendiliğinden yeniden açılabiliyor ve ajan onaysız gerçek emir gönderebiliyordu. God mode durumu artık her süreçte ortak bir dosya kilidiyle güncellenir; izleme kilit içinde durumu yeniden okur ve kapalıysa ya da yeni bir oturum başladıysa hiçbir şey yazmaz. Onaysız gönderimden hemen önce god mode bir kez daha okunur; kapatılmışsa emir gitmez, bilet onaya düşer.
+- Telegram'dan (ya da panelden) onaylanan bir emir gönderilirken izlemenin "pozisyonu kalmayan koruyucu emir" temizliği, giriş henüz gitmeden konan stop ve hedefi iptal edebiliyordu (pozisyon stopsuz kalabilirdi). Temizlik artık gönderim kilidi altında çalışır ve journal'da gönderiliyor / gönderildi / belirsiz görünen biletlerin sembollerine dokunmaz.
+- Telegram botu iki yerde dinlenince basışlar ve `/godkapat` yanlış makineye gidebiliyordu: aynı klasörde ikinci dinleyici artık başlamaz; başka bir makinede de dinleniyorsa Telegram'a (saatte en fazla bir kez) makine adıyla uyarı gelir; `/durum` ve `/godkapat` cevabı hangi makinenin verdiğini yazar. Yeni `.env` ayarı `TELEGRAM_POLLER=false`: bu makine botu dinlemez (sunucudaki servis bu satırı yok sayar). `install-watch-task.ps1` görevi yeniden kurarken ya da kaldırırken arkada kalan eski `watch` sürecini de durdurur.
+- Telegram onayında emir durumu belirsiz kaldığında (bağlantı koptu, journal'a yazılamadı) cevap artık "Gönderilemedi" değil "DURUM BELİRSİZ - borsayı kontrol edin"; gönderilen emirler listelenir.
+- `/durum` ve diğer komutlar yalnızca botla kendi özel sohbetinizde çalışır; bir gruptan ya da başkasından gelen mesaja bot hiç cevap vermez (hesap bilgisi gruba gitmez).
 
 ## [0.11.0] - 2026-11-26
 
