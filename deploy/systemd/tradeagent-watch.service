@@ -20,6 +20,9 @@ Group=tradeagent
 WorkingDirectory=/opt/tradeagent/app
 Environment=PYTHONUNBUFFERED=1
 Environment=XDG_CACHE_HOME=/var/cache/tradeagent
+# The server listens to the Telegram buttons even if the .env copied from the computer says
+# TELEGRAM_POLLER=false (.env never overrides a variable set here). docs/TELEGRAM.md
+Environment=TELEGRAM_POLLER=true
 ExecStart=/opt/tradeagent/venv/bin/tradeagent --config /opt/tradeagent/app/config.yaml watch --universe --tf 5m,15m --htf 1d --live --demo-auto --no-desktop
 Restart=always
 RestartSec=15

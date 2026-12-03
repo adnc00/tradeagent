@@ -1037,8 +1037,9 @@ def cmd_risk_calc(args: argparse.Namespace, cfg: Config) -> int:
 
 WAKE_DELAY_SECONDS = 20
 _sleep = time.sleep
-# One sender at a time inside this process: the watch cycle's unattended sends and the Telegram
-# approval thread (``telegram_bot``). Across processes the journal's atomic claim does the same job.
+# One sender at a time inside this process: the watch cycle's unattended sends and orphan cleanup, and the
+# Telegram approval thread (``telegram_bot``). Across processes the journal's atomic claim does the same job
+# (and ``clean_orphans`` skips the symbols the journal shows in flight).
 SEND_LOCK = threading.Lock()
 
 
@@ -1065,11 +1066,20 @@ def auto_problems(cfg: Config, symbols: list[str], live_flag: bool) -> list[str]
     return problems
 
 
+def god_active(cfg: Config, broker: Broker) -> bool:
+    """God mode is on (read from the file now) for this broker's account."""
+    state = god.load(cfg)
+    return state.on and state.account in (None, broker.name)
+
+
 def submit_unattended(
     ticket_id: str, broker: Broker, journal: Journal, cfg: Config, mode: str = "paper", *, god_mode: bool = False
 ) -> SendOutcome:
     """Send a ticket without asking. Without god mode: only on a demo/paper broker, with every risk and
-    stale check. In god mode (switched on in the panel): on any account, with the hard rules only."""
+    stale check. In god mode (switched on in the panel): on any account, with the hard rules only.
+
+    In god mode the switch is read again right before sending: switched off meanwhile (``/godkapat``,
+    the panel) the outcome is ``god-off``, nothing is sent and the ticket waits for approval."""
     if god_mode:
         ticket = journal.get_ticket(ticket_id)
         if ticket is None or ticket.status != "new":
@@ -1078,6 +1088,9 @@ def submit_unattended(
         if reasons:
             journal.add_ticket_note(ticket.id, "god mode gönderim reddi: " + " | ".join(reasons))
             return SendOutcome("rejected", EXIT_REJECTED, ["God mode gönderemedi:", *(f"  - {r}" for r in reasons)],
+                               ticket=prepared, equity=state.equity)
+        if not god_active(cfg, broker):
+            return SendOutcome("god-off", EXIT_ABORTED, ["God mode kapatıldı; bilet onaysız GÖNDERİLMEDİ, onay bekleyecek."],
                                ticket=prepared, equity=state.equity)
         journal.add_ticket_note(ticket.id, f"god mode: onaysız gönderim ({broker.name}, {broker.environment})"
                                 + (f"; göz ardı edilen uyarılar: {' | '.join(warnings)}" if warnings else ""))
@@ -1249,6 +1262,23 @@ _GOD_STOP_TR = {
 }
 
 
+def clean_orphans(broker: Broker, journal: Journal) -> None:
+    """Cancel protective orders left on symbols without a position. Under ``SEND_LOCK`` (the Telegram
+    approval thread), and never on a symbol whose ticket is being or was just sent: its stop and take-profit
+    go out before the entry, so for a moment they look like orphans (the panel sends from another process)."""
+    cleaner = getattr(broker, "cancel_orphans", None)
+    if cleaner is None:
+        return
+    try:
+        with SEND_LOCK:
+            cleaned = cleaner(busy=journal.symbols_in_flight)
+    except Exception as exc:  # housekeeping only
+        print(f"Uyarı: artık emir temizliği yapılamadı ({exc}).")
+        return
+    for symbol in cleaned:
+        print(f"  {symbol}: pozisyonu kalmayan koruyucu emirler iptal edildi")
+
+
 def god_equity(cfg: Config, broker: Broker, journal: Journal) -> float:
     """Allocated equity: start capital + the account's net realized P&L since the start + open positions' P&L."""
     goal = cfg.goal
@@ -1258,19 +1288,25 @@ def god_equity(cfg: Config, broker: Broker, journal: Journal) -> float:
 
 
 def god_check(cfg: Config, broker: Broker, journal: Journal, channels: list) -> str | None:
-    """Move the floor; at the floor (or the stretch target) close everything and switch god mode off."""
-    state = god.load(cfg)
-    if not state.on or (state.account and state.account != broker.name):
+    """Move the floor; at the floor (or the stretch target) close everything and switch god mode off.
+
+    The account is read outside the lock (it takes seconds); the state is then re-read under the lock and
+    left alone if the user switched god mode off (or started a new session) meanwhile."""
+    seen = god.load(cfg)
+    if not seen.on or (seen.account and seen.account != broker.name):
         return None
     equity = god_equity(cfg, broker, journal)
-    state = god.update(state, equity, cfg.god)
-    decision = god.verdict(state, equity, cfg.god)
+    with god.locked(cfg):
+        state = god.load(cfg)
+        if not state.on or state.since != seen.since:
+            return None
+        state = god.update(state, equity, cfg.god)
+        decision = god.verdict(state, equity, cfg.god)
+        reason = _GOD_STOP_TR[decision] if decision is not None else None
+        god.save(cfg, state if decision is None else replace(state, on=False, stopped_reason=reason))
     if decision is None:
-        god.save(cfg, state)
         return None
     problems = _kill_broker(broker, journal, not getattr(broker, "is_demo", False))
-    reason = _GOD_STOP_TR[decision]
-    god.save(cfg, replace(state, on=False, stopped_reason=reason))
     body = (
         f"Neden: {reason}.\nSermaye: {money(equity)} USDT (taban {money(state.floor)}, zirve {money(state.peak)}).\n"
         "Tüm pozisyonlar kapatıldı, emirler iptal edildi; ajan artık onay bekleyecek."
@@ -1353,7 +1389,11 @@ def start_telegram_approvals(cfg: Config, live_flag: bool):
     if approver is None:
         return None
     bot = telegram_bot.TelegramApprovals(cfg, live_flag, *approver)
-    bot.start()
+    try:
+        bot.start()
+    except telegram_bot.PollerBusy as exc:
+        print(f"Uyarı: {exc}")
+        return None
     return bot
 
 
@@ -1387,13 +1427,7 @@ def watch_cycle(args: argparse.Namespace, cfg: Config, journal: Journal, channel
         manage_partials(broker, journal, cfg, channels)
         record_equity(broker, journal, cfg.goal)
         god_check(cfg, broker, journal, channels)
-        cleaner = getattr(broker, "cancel_orphans", None)
-        if cleaner is not None:
-            try:
-                for symbol in cleaner():
-                    print(f"  {symbol}: pozisyonu kalmayan koruyucu emirler iptal edildi")
-            except Exception as exc:  # housekeeping only
-                print(f"Uyarı: artık emir temizliği yapılamadı ({exc}).")
+        clean_orphans(broker, journal)
         for ticket_id in backfill_results(broker, journal):
             print(f"  [{ticket_id}] sonuç borsa işlemlerinden kaydedildi")
     brokers.setdefault("paper", paper_broker(cfg))
@@ -1421,13 +1455,15 @@ def watch_cycle(args: argparse.Namespace, cfg: Config, journal: Journal, channel
             killzone=setup.killzone,
             valid_minutes=cfg.execution.ticket_max_age_minutes,
         )
-        god_state = god.load(cfg)
-        god_on = god_state.on and (god_state.account in (None, broker.name))
-        if args.demo_auto or god_on:
+        god_on, outcome = False, None
+        if args.demo_auto or god_active(cfg, broker):
             with SEND_LOCK:
-                outcome = submit_unattended(
-                    current.id, broker, journal, cfg, "live" if live_for(current.symbol) else "paper", god_mode=god_on
-                )
+                god_on = god_active(cfg, broker)  # again: /godkapat or the panel may have switched it off meanwhile
+                if args.demo_auto or god_on:
+                    outcome = submit_unattended(
+                        current.id, broker, journal, cfg, "live" if live_for(current.symbol) else "paper", god_mode=god_on
+                    )
+        if outcome is not None and outcome.status != "god-off":  # god-off: the ticket goes to approval below
             if outcome.status == "rejected":
                 for line in outcome.lines:
                     print(line)
@@ -1458,6 +1494,8 @@ def watch_cycle(args: argparse.Namespace, cfg: Config, journal: Journal, channel
                 )
             _send(channels, alert)
             continue
+        if outcome is not None:
+            print(f"  [{current.id}] {outcome.lines[0]}")
         prepared, state, reasons = prepare_ticket(current, broker, journal, cfg)
         if reasons:
             print(f"  [{current.id}] şu an onaya uygun değil:")
@@ -1559,9 +1597,12 @@ def cmd_watch(args: argparse.Namespace, cfg: Config) -> int:
         buttons_line = "kapalı"
     elif args.once or args.no_telegram_bot:
         buttons_line = "açık; düğmeleri ayrı çalışan 'telegram-bot' komutu dinler"
+    elif not notify.telegram_poller_enabled():
+        buttons_line = "açık; bu bilgisayar dinlemiyor (TELEGRAM_POLLER=false: sunucu ya da başka bir makine dinler)"
     else:
         approvals = start_telegram_approvals(cfg, args.live)
-        buttons_line = "açık; bu bilgisayar dinliyor" if approvals is not None else "kapalı"
+        buttons_line = (f"açık; bu makine dinliyor ({telegram_bot.host_name()})" if approvals is not None
+                        else "açık; ama bu klasörü başka bir süreç zaten dinliyor, ikinci dinleyici başlatılmadı")
     _send(
         channels,
         notify.Alert(
@@ -1802,17 +1843,27 @@ def cmd_telegram_bot(args: argparse.Namespace, cfg: Config) -> int:
     if not notify.telegram_approvals_enabled():
         print("TELEGRAM_APPROVALS kapalı (.env); onay botu çalıştırılmadı.")
         return EXIT_ABORTED
+    if not notify.telegram_poller_enabled():
+        print("TELEGRAM_POLLER kapalı: bu makine botu dinlemiyor (sunucu dinler); onay botu çalıştırılmadı.")
+        return EXIT_ABORTED
     user = telegram_bot.private_user_id(chat_id)
     if user is None:
         print("TELEGRAM_CHAT_ID kendi özel sohbetinizin numarası (pozitif sayı) olmalı; grup sohbetinden onay verilemez.")
         return EXIT_REJECTED
     bot = telegram_bot.TelegramApprovals(cfg, args.live, token, user)
-    print(f"Telegram onay botu çalışıyor. İşlemler: {panel.account_info(cfg, args.live)['label']}.")
+    try:
+        bot.claim()
+    except telegram_bot.PollerBusy as exc:
+        print(exc)
+        return EXIT_ABORTED
+    print(f"Telegram onay botu çalışıyor ({telegram_bot.host_name()}). İşlemler: {panel.account_info(cfg, args.live)['label']}.")
     print("Bu botu yalnızca bir yerde çalıştırın (watch de dinliyorsa: watch --no-telegram-bot). Durdurmak için Ctrl+C.")
     try:
         bot.run()
     except KeyboardInterrupt:
         print("Telegram onay botu durduruldu.")
+    finally:
+        bot.release()
     return EXIT_OK
 
 

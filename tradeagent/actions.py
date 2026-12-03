@@ -463,13 +463,17 @@ def candles(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
 # --- god mode ------------------------------------------------------------------------------------------------
 
 
+GOD_BUSY = "God mode durumu şu an başka bir işlem tarafından güncelleniyor; birkaç saniye sonra tekrar deneyin."
+
+
 def god_mode(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
-    from tradeagent import god
+    from tradeagent import filelock, god
 
     if not body.get("on"):
-        state = god.load(cfg)
-        state = replace(state, on=False, stopped_reason="kullanıcı kapattı")
-        god.save(cfg, state)
+        try:
+            state, _ = god.switch_off(cfg, "kullanıcı kapattı")
+        except filelock.LockBusy:
+            raise ActionError(409, GOD_BUSY) from None
         return {"god": {**state.as_dict()}}
     goal = cfg.goal
     if not goal.enabled:
@@ -482,7 +486,11 @@ def god_mode(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
     state = god.GodState(on=True, account=account, real_money=real_money, start_capital=goal.start_capital,
                          target=goal.target, peak=goal.start_capital, since=datetime.now(UTC).isoformat())
     state = god.update(state, goal.start_capital, cfg.god)
-    god.save(cfg, state)
+    try:
+        with god.locked(cfg):
+            god.save(cfg, state)
+    except filelock.LockBusy:
+        raise ActionError(409, GOD_BUSY) from None
     return {"god": state.as_dict()}
 
 

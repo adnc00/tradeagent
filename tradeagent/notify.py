@@ -336,6 +336,13 @@ def telegram_approvals_enabled(env: Mapping[str, str] | None = None) -> bool:
     return source.get("TELEGRAM_APPROVALS", "").strip().lower() not in _SWITCH_OFF
 
 
+def telegram_poller_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """``TELEGRAM_POLLER`` (default on): whether this machine listens to the buttons and commands. Off on a
+    computer whose bot is listened to by the server; only one poller per bot may run."""
+    source = os.environ if env is None else env
+    return source.get("TELEGRAM_POLLER", "").strip().lower() not in _SWITCH_OFF
+
+
 def notifiers_from_env(
     env: Mapping[str, str] | None = None,
     *,

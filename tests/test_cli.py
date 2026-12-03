@@ -324,11 +324,12 @@ def test_environment_is_only_read_for_api_keys():
             readers[path.relative_to(PACKAGE).as_posix()] = text
     assert set(readers) == {"config.py", "brokers/ccxt_broker.py", "brokers/alpaca_broker.py", "notify.py"}
     assert "getenv(" not in "".join(readers.values())
-    # notify.py reads only the Telegram credentials and the switch that turns the Telegram buttons OFF
-    # (it can only remove an approval path, never add one); it passes the environment on to the toast process.
+    # notify.py reads only the Telegram credentials, the switch that turns the Telegram buttons OFF and the
+    # one that stops this machine from listening to them (each can only remove an approval path, never add
+    # one); it passes the environment on to the toast process.
     notify_text = readers["notify.py"]
     assert set(re.findall(r'source\.get\("([A-Z0-9_]+)"', notify_text)) == {
-        "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_APPROVALS"}
+        "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_APPROVALS", "TELEGRAM_POLLER"}
     assert not re.search(r"os\.environ\[|os\.environ\.get", notify_text)
 
 

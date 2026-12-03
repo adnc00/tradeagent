@@ -2,7 +2,7 @@
 
 Bu kurulumdan sonra ajan her yeni fırsatı, otomatik gönderilen demo emirlerini, dolan girişleri, kapanan işlemleri ve hataları telefonunuza mesaj olarak gönderir. Onay bekleyen her fırsatın altında **✅ Onayla** ve **✖ Reddet** düğmeleri olur: bilgisayar başında olmasanız da telefondan onay verebilirsiniz (ayrıntılar: [7. adım](#7-telefondan-onay-onayla--reddet)). Kurulum yaklaşık 5 dakika sürer.
 
-> Düğmelere yalnızca **sizin Telegram hesabınız** basabilir (`TELEGRAM_CHAT_ID`). Başka biri basarsa bot "Yetkisiz" der ve hiçbir şey yapmaz. Onayla, paneldeki Onayla ile aynı kontrolleri yapar. God mode Telegram'dan açılamaz; yalnızca kapatılabilir (`/godkapat`).
+> Düğmelere yalnızca **sizin Telegram hesabınız** basabilir (`TELEGRAM_CHAT_ID`). Başka biri basarsa bot "Yetkisiz" der ve hiçbir şey yapmaz. Komutlar (`/durum`, `/godkapat`) yalnızca botla kendi özel sohbetinizde çalışır; başkasının mesajına ya da bir gruptan yazılana bot hiç cevap vermez. Onayla, paneldeki Onayla ile aynı kontrolleri yapar. God mode Telegram'dan açılamaz; yalnızca kapatılabilir (`/godkapat`).
 
 ## 1. Botu oluşturun (@BotFather)
 
@@ -72,7 +72,7 @@ python -m tradeagent.cli check
 
 `watch` çalışırken onay bekleyen her fırsat mesajının altında iki düğme çıkar:
 
-- **✅ Onayla**: emri, paneldeki **Onayla** düğmesiyle *tamamen aynı yoldan* gönderir. Aynı hesap seçilir; bilet borsanın kurallarına göre yuvarlanır ve bakiyenize göre yeniden boyutlanır; sert kurallar (stop yok ya da yanlış tarafta, fiyat stop'u zaten geçmiş, borsa minimumları) yine engeller ve gönderimden hemen önce her şey bir kez daha kontrol edilir. Sonuç mesaja cevap olarak gelir: `✅ Emir gönderildi ...` (giriş, stop, hedef, miktar, risk) ya da `❌ Gönderilemedi:` ve nedenleri.
+- **✅ Onayla**: emri, paneldeki **Onayla** düğmesiyle *tamamen aynı yoldan* gönderir. Aynı hesap seçilir; bilet borsanın kurallarına göre yuvarlanır ve bakiyenize göre yeniden boyutlanır; sert kurallar (stop yok ya da yanlış tarafta, fiyat stop'u zaten geçmiş, borsa minimumları) yine engeller ve gönderimden hemen önce her şey bir kez daha kontrol edilir. Sonuç mesaja cevap olarak gelir: `✅ Emir gönderildi ...` (giriş, stop, hedef, miktar, risk) ya da `❌ Gönderilemedi:` ve nedenleri. `⚠ DURUM BELİRSİZ - borsayı kontrol edin` gelirse emirlerin bir kısmı ya da hepsi borsada olabilir (bağlantı koptu gibi): işlemi elle yeniden açmayın, önce borsadaki açık emirlere ve pozisyonlara bakın.
 - **✖ Reddet**: bileti kapatır, hiçbir emir gönderilmez (paneldeki Reddet ile aynı).
 
 Basıldıktan sonra düğmeler mesajdan kalkar. Bilet başka bir yoldan sonuçlandıysa (panelden onaylandı, reddedildi ya da süresi doldu) düğmeler birkaç saniye içinde kendiliğinden kalkar; eski bir düğmeye basarsanız "Bu bilet artık beklemiyor" cevabı gelir. Aynı bilete iki kez basmak, ya da siz basarken ajanın aynı bileti göndermesi, **asla iki emir açmaz**.
@@ -86,11 +86,26 @@ Bota yazabileceğiniz komutlar:
 | `/durum` | Özsermaye, hedef sermayesi (hedef açıksa), açık pozisyon sayısı, god mode açık mı, onay bekleyen biletler |
 | `/godkapat` | God mode'u kapatır; ajan yeniden her işlem için onay bekler. Açık pozisyonlar ve stopları yerinde kalır. |
 
+İki cevabın sonunda `Yanıtlayan: ...` satırı, cevabı hangi makinenin (bilgisayarınız ya da sunucu) verdiğini yazar. Beklemediğiniz bir makine görürseniz bot iki yerde dinleniyordur (aşağıya bakın).
+
 God mode'u **açan** bir Telegram komutu bilerek yoktur; açmak yalnızca bilgisayardaki panelden yapılır.
 
 ### Botu yalnızca bir yerde çalıştırın
 
-Düğmeleri `watch` kendisi dinler (ayrı bir şey başlatmanız gerekmez). Aynı bot iki yerde dinlenirse (ör. hem bu bilgisayarda hem bir sunucuda) Telegram ikisini de reddeder ve kayıtta şu satır görünür: *"Bu bot başka bir bilgisayarda/sunucuda da çalışıyor; yalnızca bir yerde çalıştırın"*. Birini kapatın.
+Düğmeleri `watch` kendisi dinler (ayrı bir şey başlatmanız gerekmez). Aynı bot iki yerde dinlenirse (ör. hem bu bilgisayarda hem bir sunucuda) bir basış ya da `/godkapat` ikisinden **rastgele birine** gider: öbür makinedeki bilet onaylanmaz, öbür makinedeki god mode kapanmaz. Bu durumda:
+
+- kayıtta şu satır görünür: *"Bu bot başka bir bilgisayarda/sunucuda da çalışıyor; yalnızca bir yerde çalıştırın"*;
+- Telegram'a (saatte en fazla bir kez) `⚠ DİKKAT: bu bot iki yerde dinleniyor` mesajı gelir; mesajı hangi makinenin gönderdiği yazar.
+
+Birini kapatın. Aynı klasörde (`data_dir`) ikinci bir dinleyici zaten başlamaz: ikinci `watch` ya da `telegram-bot` bunu söyler ve dinlemez.
+
+Ajan sunucuda çalışıyorsa, bilgisayardaki `.env` dosyasına şunu yazın; bu bilgisayar o zaman botu hiç dinlemez (`watch` ve `telegram-bot` dinleyiciyi başlatmaz):
+
+```
+TELEGRAM_POLLER=false
+```
+
+`Send-ToServer.ps1` bu `.env`'i sunucuya da kopyalar; sunucudaki servis bu satırı yok sayar ve dinlemeye devam eder (`deploy/systemd/tradeagent-watch.service`: `TELEGRAM_POLLER=true`). Bilgisayara geri döndüğünüzde (`Disable-LocalWatch.ps1 -Enable`) satırı silin ya da `true` yapın.
 
 Düğmeleri ayrı bir servis olarak dinlemek isterseniz (ör. sunucuda `watch` ile yan yana):
 
@@ -113,7 +128,8 @@ python -m tradeagent.cli watch --universe --live --no-telegram-bot
 | Mesaj gelmiyor ama hata da yok | `.env` dosyası `config.yaml` ile aynı klasörde mi? Dosyayı kaydettiniz mi? `check` ile kontrol edin. |
 | Düğmeler çıkmıyor | `TELEGRAM_APPROVALS=false` mı? `TELEGRAM_CHAT_ID` bir grup numarası mı (eksiyle başlar)? Onay yalnızca kendi özel sohbetinizden verilir. Otomatik gönderilen (demo otomatik, god mode) emirlerde düğme olmaz. |
 | Düğmeye basınca bir şey olmuyor | `watch` (ya da `telegram-bot`) çalışmıyor; ya da `watch --once` kullanıyorsunuz. Bilgisayar kapalıysa düğmeler cevapsız kalır. |
-| Kayıtta "başka bir bilgisayarda/sunucuda da çalışıyor" | Aynı bot iki yerde dinleniyor; birini kapatın (yukarıdaki 7. adım). |
+| Kayıtta "başka bir bilgisayarda/sunucuda da çalışıyor" ya da Telegram'da "bu bot iki yerde dinleniyor" | Aynı bot iki yerde dinleniyor; birini kapatın ya da dinlememesi gereken makinede `.env`'e `TELEGRAM_POLLER=false` yazın (yukarıdaki 7. adım). |
+| "bu klasörü (data_dir) başka bir süreç zaten dinliyor" | Bu bilgisayarda başka bir `watch` ya da `telegram-bot` zaten çalışıyor; düğmeleri o dinler. Fazlasını kapatın (Görev Yöneticisi ya da `Disable-LocalWatch.ps1`). |
 
 ## Güvenlik
 

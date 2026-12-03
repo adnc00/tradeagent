@@ -22,7 +22,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from tradeagent import filelock
+
 STATE_FILE = "god_mode.json"
+LOCK_TIMEOUT = 10.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +95,23 @@ def verdict(state: GodState, equity: float, settings: GodConfig) -> str | None:
 
 def _path(cfg) -> Path:
     return Path(cfg.data_dir) / STATE_FILE
+
+
+def locked(cfg):
+    """Hold this for every read-modify-write of the state (watch, panel, Telegram; any process), and
+    re-read the state inside it. Raises ``filelock.LockBusy`` after ``LOCK_TIMEOUT`` seconds."""
+    return filelock.exclusive(_path(cfg).with_name(STATE_FILE + ".lock"), LOCK_TIMEOUT)
+
+
+def switch_off(cfg, reason: str) -> tuple[GodState, bool]:
+    """Switch god mode off (under the lock); returns the saved state and whether it was on."""
+    with locked(cfg):
+        state = load(cfg)
+        if not state.on:
+            return state, False
+        state = replace(state, on=False, stopped_reason=reason, updated_at=datetime.now(UTC).isoformat())
+        save(cfg, state)
+        return state, True
 
 
 def load(cfg) -> GodState:
