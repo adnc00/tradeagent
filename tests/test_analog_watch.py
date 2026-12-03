@@ -355,6 +355,6 @@ def test_analog_backtest_warns_about_a_small_sample_and_missing_data(env, capsys
     cfg = load_config(config_path)
     assert run(config_path, "analog-backtest", "--symbols", "BTC/USDT", "--tf", "1h", "--k", "3") != 0
     assert "history" in capsys.readouterr().out
-    store_frame(cfg, "BTC/USDT", "1h", random_ohlc(1300))
+    store_frame(cfg, "BTC/USDT", "1h", random_ohlc(1100))  # ~90 points after the warm-up: a small sample
     assert run(config_path, "analog-backtest", "--symbols", "BTC/USDT", "--tf", "1h", "--k", "3") == 0
     assert "30'dan az" in capsys.readouterr().out

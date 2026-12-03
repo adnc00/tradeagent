@@ -353,7 +353,23 @@ def resize_for_account(ticket: OrderTicket, equity: float, broker: Broker, limit
     sized = replace(ticket, qty=broker.normalize_qty(ticket.symbol, floor_to_step(qty, lot_step(ticket.symbol))))
     if limits is not None and sized.market == "futures":
         sized = replace(sized, leverage=auto_leverage(sized.qty, sized.entry, equity, sized.leverage, limits))
+    if is_analog(sized):
+        capped = fit_margin(sized.qty, sized.entry, sized.leverage, equity, sized.symbol)
+        if capped != sized.qty:
+            sized = replace(sized, qty=broker.normalize_qty(sized.symbol, capped))
     return sized
+
+
+def is_analog(ticket: OrderTicket) -> bool:
+    return ticket.setup_id.startswith("analog:")
+
+
+def fit_margin(qty: float, entry: float, leverage: float, equity: float, symbol: str) -> float:
+    """Analog stops are tight by design: when the full-risk size needs more margin than the account has,
+    the largest size the margin carries (the risk then stays below ``risk_pct``, never above it)."""
+    if qty <= 0 or entry <= 0 or leverage <= 0 or qty * entry / leverage <= equity:
+        return qty
+    return floor_to_step(equity * leverage / entry, lot_step(symbol))
 
 
 def current_price(broker: Broker, cfg: Config, symbol: str) -> float | None:
@@ -685,6 +701,7 @@ def _analog_ticket(signal: analog.AnalogSignal, cfg: Config, state: AccountState
     except ValueError:
         qty = 0.0
     leverage = auto_leverage(qty, signal.entry, state.equity, cfg.scanner.leverage, cfg.risk) if market == "futures" else 1.0
+    qty = fit_margin(qty, signal.entry, leverage, state.equity, signal.symbol)
     return OrderTicket(
         id=f"t-a{digest}", setup_id=f"analog:{signal.timeframe}:k{signal.k}:{digest}", symbol=signal.symbol,
         side=signal.side, entry=signal.entry, stop=signal.stop, targets=[signal.target], qty=qty, leverage=leverage,

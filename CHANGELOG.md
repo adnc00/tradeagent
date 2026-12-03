@@ -2,6 +2,20 @@
 
 Biçim [Keep a Changelog](https://keepachangelog.com/tr-TR/1.1.0/), sürümler [SemVer](https://semver.org/lang/tr/).
 
+## [0.13.0] - 2026-12-03
+
+### Eklendi
+- **Benzer mum taraması** (videodaki yöntem): son 2-5 kapanmış mumun şekli (ATR'ye göre ölçeklenmiş) yerel geçmişte aranır; en yakın benzerlerin ardından fiyatın ne yaptığı ölçülür (hedefe stoptan önce gitme oranı, en kötü ters hareket, beklenti R cinsinden).
+- `tradeagent history`: kapanmış mumları `data/history.sqlite` dosyasına indirir (`--symbols` ya da `--universe`, `--tf 5m,15m,30m,1h,4h`, `--bars`, varsayılan 30.000 mum). Yarıda kalırsa tekrar çalıştırınca yalnızca eksik mumları indirir; `watch` her turda yalnızca yeni kapanan mumları ekler.
+- **ICT filtresi** (`analog.filter_ict`): ICT bileti, benzerleri bu biletin kendi stop ve hedef mesafesiyle başabaş oranından daha seyrek hedefe gittiyse reddedilir; nedeni Türkçe yazılır. Geçmiş yoksa bilet bir notla geçer.
+- **Ayrı strateji** (`analog.strategy`, kodda varsayılan kapalı; örnek ayarda açık): benzerlerin yeterince çoğu aynı yöne gittiyse kapanış fiyatından bilet açılır. Stop geçmişten ölçülür (kârla biten benzerlerin %90'ının gördüğü en kötü ters hareketin biraz dışı), hedef küçük ve gerçekçi (benzerlerin ortanca lehe hareketi). Aynı mum kapanışı bir kez değerlendirilir; sembol başına tek bilet, `max_open_positions` sınırı.
+- **İz süren stop** (strateji biletleri): fiyat aktivasyon seviyesini geçince borsada `TRAILING_STOP_MARKET` emri kârı takip eder; paper hesap aynı kuralı mum mum uygular.
+- `tradeagent analog-backtest`: yalnızca o ana kadarki mumlarla (geleceğe bakmadan) yürüyen geri test; işlem sayısı, kazanma oranı, ortalama R, toplam, maksimum drawdown, çıkış nedenleri. 30'dan az işlemde açık uyarı.
+- Açıklama ve panel: "Geçmişte benzer mumlar" adımı, önizlemede "Geçmiş benzerler" satırı, grafikte iz süren stop çizgisi ve grafiğin altında **Benzerler**: en yakın geçmiş anların küçük grafikleri (yeşil çerçeve: işlemin yönüne gitti, kırmızı: ters gitti).
+
+### Değişti
+- Strateji biletlerinin stopları kısa olduğundan, tam risk payı için gereken teminat hesabı aşarsa bilet hesabın taşıyabileceği en büyük miktarla açılır; risk o zaman `risk_pct`'nin altında kalır, hiçbir zaman üstüne çıkmaz.
+
 ## [0.12.0] - 2026-11-27
 
 ### Eklendi

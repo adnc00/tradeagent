@@ -113,7 +113,7 @@ def _preview_body(
     gain = metrics.rr * metrics.risk_amount if metrics.rr is not None else None
     partial = plan_for_ticket(prepared, cfg, broker)
     return {
-        "facts": [["Kademeli kâr", _staged_fact(prepared, partial)]],
+        "facts": [["Kademeli kâr", _staged_fact(prepared, partial)], ["Geçmiş benzerler", _analog_fact(prepared)]],
         "tp1_price": partial.tp1_price if partial is not None else None,
         "ticket": _ticket_dict(prepared),
         "metrics": {
@@ -137,10 +137,30 @@ def _preview_body(
 
 def _staged_fact(ticket: OrderTicket, partial) -> str:
     """One line for the preview: how the target is reached step by step (or that it is one step)."""
+    if partial is None and ticket.trail_pct is not None and ticket.trail_activation is not None:
+        return (f"yok: kâr iz süren stop ile korunur (%{tr(ticket.trail_pct)} geri dönüşte kapanır, "
+                f"{tr(ticket.trail_activation)} seviyesinden sonra devrede) · hedef @ {tr(ticket.take_profit)}")
     if partial is None:
         return "yok: pozisyon hedefte tek seferde kapanır"
     text = f"%{tr(partial.pct)} @ {tr(partial.tp1_price)} ({tr(partial.r)}R) · kalan @ {tr(ticket.take_profit)}"
     return text + (" · sonra stop girişe" if partial.move_stop else "")
+
+
+def _analog_fact(ticket: OrderTicket) -> str:
+    """One line for the preview: what the look-alikes in the stored history did (or why there are none)."""
+    summary = ticket.analog
+    if not summary:
+        return "-"
+    if summary.get("status") != "ok":
+        return str(summary.get("reason") or summary.get("status") or "-")
+    text = f"{summary.get('count', 0)} benzer (son {summary.get('k')} mum, {summary.get('timeframe')})"
+    hit = summary.get("hit_rate")
+    if hit is not None:
+        text += f" · %{tr(round(float(hit) * 100))}'i stoptan önce hedefe"
+    expectancy = summary.get("expectancy_r")
+    if expectancy is not None:
+        text += f" · beklenti {'+' if float(expectancy) >= 0 else ''}{tr(round(float(expectancy), 2))}R"
+    return text
 
 
 def preview(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
@@ -445,7 +465,47 @@ def _chart_levels(cfg, ticket_id: object) -> dict[str, Any] | None:
         tp1 = plan.tp1_price if plan is not None else None
     if tp1 is not None:
         levels["tp1"] = tp1
+    if ticket.trail_activation is not None:
+        levels["trail_activation"] = ticket.trail_activation
     return levels
+
+
+def _analog_matches(cfg, ticket_id: object) -> dict[str, Any] | None:
+    """The stored candles around each look-alike of an analog-searched ticket, for small charts under the
+    main one: the ``k`` pattern candles and the ``horizon`` candles after them. ``good``: price then moved
+    the ticket's way. ``None`` without matches or without the history file."""
+    journal = Journal(cfg.journal_path)
+    try:
+        ticket = journal.get_ticket(str(ticket_id or "").strip().lower())
+    finally:
+        journal.close()
+    summary = ticket.analog if ticket is not None else None
+    if not summary or not summary.get("matches") or not summary.get("timeframe"):
+        return None
+    store = cli.open_history(cfg)
+    if store is None:
+        return None
+    try:
+        frame = store.load(cfg.crypto.exchange, ticket.symbol, str(summary["timeframe"]))
+    finally:
+        store.close()
+    k, horizon = int(summary.get("k") or 3), int(summary.get("horizon") or 24)
+    side = str(summary.get("side") or ticket.side.value)
+    stamps = [int(ts.timestamp() * 1000) for ts in frame.index]
+    where = {ts: i for i, ts in enumerate(stamps)}
+    shown = []
+    for end in summary["matches"]:
+        i = where.get(int(end))
+        if i is None or i - k + 1 < 0 or i + horizon >= len(frame):
+            continue
+        part = frame.iloc[i - k + 1: i + horizon + 1]
+        rows = [[stamps[i - k + 1 + j], float(r.open), float(r.high), float(r.low), float(r.close)]
+                for j, r in enumerate(part.itertuples())]
+        moved_up = float(frame["close"].iloc[i + horizon]) > float(frame["close"].iloc[i])
+        shown.append({"end": int(end), "candles": rows, "good": moved_up if side == "long" else not moved_up})
+    if not shown:
+        return None
+    return {"k": k, "horizon": horizon, "side": side, "timeframe": summary["timeframe"], "matches": shown}
 
 
 def candles(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
@@ -466,6 +526,12 @@ def candles(cfg, live: bool, body: dict[str, Any]) -> dict[str, Any]:
         levels = _chart_levels(cfg, body.get("ticket_id"))
         if levels is not None:
             out["levels"] = levels
+        try:
+            matches = _analog_matches(cfg, body.get("ticket_id"))
+        except Exception:  # the look-alike charts are an extra: the main chart is shown without them
+            matches = None
+        if matches is not None:
+            out["analog_matches"] = matches
     return out
 
 

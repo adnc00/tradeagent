@@ -288,6 +288,7 @@ def test_parser_offers_no_confirmation_bypass():
         "--equity", "--risk", "--entry", "--stop", "--leverage", "--side",
         "--interval", "--once", "--no-desktop", "--demo-auto", "--universe", "--top", "--port", "--no-browser",
         "--no-telegram-bot",  # only stops listening for the Telegram buttons; approves nothing
+        "--bars", "--step", "--k",  # history download size and backtest settings; they never send an order
     }
     # The only unattended path is watch --demo-auto, and it is demo-only (tests/test_watch.py).
     assert {name for name, p in subparsers.choices.items() if "--demo-auto" in _options(p)} == {"watch"}

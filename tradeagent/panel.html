@@ -40,6 +40,7 @@
   --mark-target: #3fcf72;
   --mark-tp1: #a3ecb9;
   --mark-liq: #ff8a3d;
+  --mark-trail: #7dd3fc;
   --band-risk: rgba(242, 85, 90, .15);
   --band-reward: rgba(63, 207, 114, .13);
   --radius-card: 20px;
@@ -182,6 +183,15 @@ footer { color: var(--faint); font-size: var(--fs-small); display: flex; justify
 .chart-legend li b { color: var(--text); font-weight: 600; }
 .chart-legend i { display: block; width: 14px; height: 0; border-top: 2px solid currentColor; transform: translateY(-3px); }
 .chart-legend i.dash { border-top-style: dashed; }
+.analogs { padding: 6px 6px 8px; border-top: 1px solid var(--glass-edge); margin-top: 4px; }
+.analogs-head { color: var(--text); font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+.analogs-head span { color: var(--muted); font-weight: 400; }
+.analogs-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 6px; }
+.analog { margin: 0; border-radius: 10px; padding: 4px 4px 2px; border: 1px solid var(--glass-edge); }
+.analog.good { border-color: var(--mark-target); }
+.analog.bad { border-color: var(--mark-stop); }
+.analog svg { width: 100%; height: 52px; display: block; }
+.analog figcaption { color: var(--muted); font-size: 10.5px; text-align: center; font-variant-numeric: tabular-nums; }
 .chart-legend i.box { height: 9px; border: 1px solid currentColor; border-radius: 2px; transform: none; background: color-mix(in srgb, currentColor 22%, transparent); }
 .chart-legend i.dot { width: 8px; height: 8px; border: 2px solid currentColor; border-radius: 50%; margin-left: 2px; transform: none; }
 .chart-box svg.no-marks ~ .chart-legend { opacity: .45; }
@@ -476,6 +486,10 @@ dialog::backdrop { background: rgba(0,0,0,.62); }
                 <label class="chart-toggle"><input type="checkbox" id="dlg-draw" checked> Çizimleri göster</label>
               </div>
               <ul class="chart-legend" id="dlg-legend" hidden></ul>
+              <div class="analogs" id="dlg-analogs" hidden>
+                <div class="analogs-head">Benzerler <span id="dlg-analogs-note"></span></div>
+                <div class="analogs-row" id="dlg-analogs-row"></div>
+              </div>
             </div>
           </div>
           <dl class="facts" id="dlg-facts"></dl>
@@ -818,7 +832,7 @@ function renderTickets(s) {
 /* candle chart with the setup's reasoning: swept liquidity, MSS, FVG, the orders and the risk/reward bands */
 const MARK_VARS = {
   sweep: "--mark-sweep", mss: "--mark-mss", fvg: "--mark-fvg", fvgFill: "--mark-fvg-fill", entry: "--mark-entry",
-  stop: "--mark-stop", target: "--mark-target", tp1: "--mark-tp1", liq: "--mark-liq", risk: "--band-risk",
+  stop: "--mark-stop", target: "--mark-target", tp1: "--mark-tp1", liq: "--mark-liq", trail: "--mark-trail", risk: "--band-risk",
   reward: "--band-reward", faint: "--faint", control: "--control",
 };
 function markColors() {
@@ -856,7 +870,7 @@ function drawCandles(svg, candles, levels) {
   const span = bHi - bLo || bHi * 0.01;
   // a level far away from the candles (e.g. the liquidation of a low-leverage trade) gets an edge note, not a line
   const near = v => isNum(v) && v >= bLo - span * 1.5 && v <= bHi + span * 1.5;
-  const keys = ["entry", "stop", "target", "tp1", "liquidation", "sweep_level", "sweep_extreme", "mss_level", "fvg_top", "fvg_bottom"];
+  const keys = ["entry", "stop", "target", "tp1", "trail_activation", "liquidation", "sweep_level", "sweep_extreme", "mss_level", "fvg_top", "fvg_bottom"];
   const prices = bars.concat(keys.map(k => lv[k]).filter(near));
   let lo = Math.min(...prices), hi = Math.max(...prices);
   const pad = (hi - lo) * 0.06 || hi * 0.01; lo -= pad; hi += pad;
@@ -932,6 +946,7 @@ function drawCandles(svg, candles, levels) {
     ["stop", "Stop", col.stop, "", 1.4],
     ["entry", "Giriş", col.entry, "", 1.6],
     ["tp1", "Kısmi kâr", col.tp1, "4 3", 1.3],
+    ["trail_activation", "İz süren stop", col.trail, "1 3", 1.3],
     ["target", "Hedef", col.target, "", 1.4],
   ];
   for (const [key, label, color, dash, width] of orders) {
@@ -967,12 +982,52 @@ function renderLegend(lv) {
   if (isNum(lv.entry)) items.push(["", "--mark-entry", "Giriş", lv.position ? "pozisyonun açıldığı ortalama fiyat." : "emrin beklediği fiyat (limit emir)."]);
   if (isNum(lv.stop)) items.push(["", "--mark-stop", "Stop", "fiyat buraya gelirse zarar kesilir; kırmızı alan göze alınan riski gösterir."]);
   if (isNum(lv.tp1)) items.push(["dash", "--mark-tp1", "Kısmi kâr", "pozisyonun bir kısmı burada kapanır, kalanın stopu girişe çekilir."]);
+  if (isNum(lv.trail_activation)) items.push(["dash", "--mark-trail", "İz süren stop", "fiyat bu seviyeyi geçince stop fiyatı takip etmeye başlar; en iyi noktadan belirli bir yüzde geri dönerse pozisyon kârla kapanır."]);
   if (isNum(lv.target)) items.push(["", "--mark-target", "Hedef", "kârın alınacağı fiyat; yeşil alan beklenen kazancı gösterir."]);
   if (isNum(lv.liquidation)) items.push(["dash", "--mark-liq", "Likidasyon", "kaldıraç yüzünden borsanın pozisyonu zorla kapatacağı fiyat; stop bundan önce gelmeli."]);
   for (const [shape, color, head, text] of items) {
     ul.append(el("li", {}, el("i", { class: shape, style: `color:var(${color})` }), el("span", {}, el("b", { text: head + ": " }), text)));
   }
   ul.hidden = !items.length;
+}
+// Small charts of the look-alikes the analog search found in the stored history: the pattern candles
+// (bright), a dashed line where the pattern ended, then what price did next. Green frame: it went the
+// ticket's way; red: it did not.
+function drawAnalogs(data) {
+  const box = $("dlg-analogs"), row = $("dlg-analogs-row");
+  row.textContent = "";
+  const matches = (data && data.matches) || [];
+  box.hidden = !matches.length;
+  if (!matches.length) return;
+  const good = matches.filter(m => m.good).length;
+  $("dlg-analogs-note").textContent = `- geçmişte bu son ${data.k} muma en çok benzeyen ${matches.length} an (${data.timeframe}) ve ardından gelen ${data.horizon} mum; ${good}/${matches.length} tanesi bu işlemin yönüne gitti.`;
+  const ns = "http://www.w3.org/2000/svg";
+  const fmt = new Intl.DateTimeFormat("tr-TR", { day: "2-digit", month: "2-digit", year: "2-digit", timeZone: TZ });
+  for (const m of matches) {
+    const c = m.candles, W = 92, H = 52, P = 3;
+    const lo = Math.min(...c.map(x => x[3])), hi = Math.max(...c.map(x => x[2])) || 1;
+    const y = v => P + (hi - v) / ((hi - lo) || hi * 0.01) * (H - 2 * P);
+    const step = (W - 2 * P) / c.length;
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    svg.setAttribute("aria-hidden", "true");
+    c.forEach((k, i) => {
+      const [, o, h, l, cl] = k, x = P + (i + 0.5) * step, past = i < data.k;
+      const color = past ? (cl >= o ? "#f2f2f2" : "#9aa0a8") : (cl >= o ? "#9b9b9b" : "#55595f");
+      const wick = document.createElementNS(ns, "line");
+      for (const [a, v] of Object.entries({ x1: x, x2: x, y1: y(h), y2: y(l), stroke: color, "stroke-width": 0.8 })) wick.setAttribute(a, v);
+      const rect = document.createElementNS(ns, "rect");
+      for (const [a, v] of Object.entries({ x: x - Math.max(0.6, step * 0.3), y: Math.min(y(o), y(cl)), width: Math.max(1.2, step * 0.6), height: Math.max(0.8, Math.abs(y(o) - y(cl))), fill: color })) rect.setAttribute(a, v);
+      svg.append(wick, rect);
+    });
+    const cut = document.createElementNS(ns, "line");
+    const cx = P + data.k * step;
+    for (const [a, v] of Object.entries({ x1: cx, x2: cx, y1: P, y2: H - P, stroke: "var(--mark-entry)", "stroke-width": 0.8, "stroke-dasharray": "2 2" })) cut.setAttribute(a, v);
+    svg.append(cut);
+    const fig = el("figure", { class: "analog " + (m.good ? "good" : "bad"), title: m.good ? "ardından işlemin yönüne gitti" : "ardından ters gitti" });
+    fig.append(svg, el("figcaption", { text: fmt.format(new Date(m.end)) }));
+    row.append(fig);
+  }
 }
 $("dlg-draw").addEventListener("change", (e) => {
   chartMarks = e.target.checked;
@@ -998,6 +1053,7 @@ async function showChart(symbol, known, timeframe, ticketId) {
   if (known && "tp1" in known && known.tp1 == null) delete levels.tp1;  // the preview found no staged exit
   drawCandles($("dlg-svg"), r.ok ? r.data.candles : [], levels);
   renderLegend(r.ok && r.data.candles.length ? levels : {});
+  drawAnalogs(r.ok ? r.data.analog_matches : null);
 }
 
 function renderGod(s) {
@@ -1267,6 +1323,7 @@ function openDialog({ title, lead, facts, reasons, needWord, okText, okClass, on
     for (const [head, body] of explanation) ex.append(el("p", {}, el("b", { text: head + ": " }), body));
   }
   $("dlg-chart").hidden = true;
+  $("dlg-analogs").hidden = true;
   const alt = $("dlg-alt");
   alt.hidden = !onAlt; alt.textContent = altText || ""; alt.disabled = false;
   dlgAlt = onAlt || null;

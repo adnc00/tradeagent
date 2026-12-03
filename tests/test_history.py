@@ -25,16 +25,17 @@ class FakeClient:
     def milliseconds(self) -> int:
         return self.now
 
-    def rows(self) -> list[list[float]]:
-        current = (self.now // HOUR) * HOUR  # the still-open candle
-        first = current - (self.total - 1) * HOUR
-        return [[t, 100.0, 101.0, 99.0, 100.5, 10.0] for t in range(first, current + 1, HOUR)]
+    def rows(self, timeframe: str = "1h") -> list[list[float]]:
+        step = history.TIMEFRAME_MS[timeframe]
+        current = (self.now // step) * step  # the still-open candle
+        first = current - (self.total - 1) * step
+        return [[t, 100.0, 101.0, 99.0, 100.5, 10.0] for t in range(first, current + 1, step)]
 
     def fetch_ohlcv(self, symbol, timeframe, since=None, limit=None, params=None):
         if self.fail_after is not None and len(self.calls) >= self.fail_after:
             raise ConnectionError("network down")
         self.calls.append((since, limit))
-        return [r for r in self.rows() if r[0] >= since][:limit]
+        return [r for r in self.rows(timeframe) if r[0] >= since][:limit]
 
 
 @pytest.fixture
